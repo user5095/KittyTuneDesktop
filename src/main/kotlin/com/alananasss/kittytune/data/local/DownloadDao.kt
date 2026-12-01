@@ -189,6 +189,11 @@ class DownloadDao(private val db: AppDatabase) {
         db.query("SELECT * FROM downloaded_tracks WHERE localAudioPath != '' ORDER BY downloadedAt DESC", mapper = ::track)
     }
 
+    // ID membership only: same predicate as getAllTracks, with no full-row hydration/sort.
+    fun getDownloadedTrackIds(): Flow<List<Long>> = db.observe {
+        db.query("SELECT id FROM downloaded_tracks WHERE localAudioPath != ''") { rs -> rs.getLong("id") }
+    }
+
     suspend fun getAllTracksList(): List<LocalTrack> =
         db.query("SELECT * FROM downloaded_tracks WHERE localAudioPath != '' ORDER BY downloadedAt DESC", mapper = ::track)
 
@@ -549,6 +554,15 @@ class DownloadDao(private val db: AppDatabase) {
         mapper = ::statsMonth,
     )
 
+    suspend fun getTrackHabit(trackId: Long, since: Long): Pair<Int, Int> =
+        db.query(
+            """SELECT SUM(CASE WHEN eventType IN ('PLAY_COMPLETE', 'REPEAT_ONE_LOOP', 'MANUAL_REPLAY') THEN 1 ELSE 0 END) AS plays,
+                      SUM(CASE WHEN eventType = 'SKIP_NEXT' AND listenDurationMs < 30000 THEN 1 ELSE 0 END) AS skips
+               FROM listening_stats WHERE trackId = ? AND timestamp >= ?""",
+            trackId, since,
+            mapper = { it.getInt("plays") to it.getInt("skips") },
+        ).firstOrNull() ?: (0 to 0)
+
     suspend fun getEventsAfter(since: Long): List<ListeningStatsEvent> =
         db.query("SELECT * FROM listening_stats WHERE timestamp >= ? ORDER BY timestamp DESC", since, mapper = ::statsEvent)
 
@@ -775,7 +789,8 @@ class DownloadDao(private val db: AppDatabase) {
             "INSERT OR IGNORE INTO listening_stats(trackId,trackTitle,artistName,artistId," +
                 "artistPermalink,artistAvatarUrl,artworkUrl,source,eventType,listenDurationMs," +
                 "trackDurationMs,timestamp,furthestPositionMs,syncEventId,genre) " +
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                "SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,:eventId,? " +
+                "WHERE :eventId IS NULL OR NOT EXISTS (SELECT 1 FROM listening_stats WHERE syncEventId = :eventId)"
     }
 }
 

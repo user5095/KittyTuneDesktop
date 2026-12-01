@@ -17,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -63,7 +64,7 @@ object ListeningStatsRepository {
     /** Called after anything that changes the table, from either side. */
     fun onStatsChanged() {
         cache.clear()
-        _revision.value = _revision.value + 1
+        _revision.update { it + 1 }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -182,6 +183,10 @@ object ListeningStatsRepository {
     suspend fun getUniqueTracks(since: Long): Int = getSnapshot(since).uniqueTracks
     suspend fun getUniqueArtists(since: Long): Int = getSnapshot(since).uniqueArtists
     suspend fun getEventCount(type: String, since: Long): Int = dao.getEventCountByType(type, since)
+
+    /** (times played through, times skipped early) for one track over the last 90 days, for the pet's hints. */
+    suspend fun trackHabit(trackId: Long): Pair<Int, Int> =
+        dao.getTrackHabit(trackId, System.currentTimeMillis() - 90L * 24 * 3_600_000)
     suspend fun getEvents(since: Long): List<ListeningStatsEvent> = dao.getEventsAfter(since)
 
     /** Artists heard before [before], lower-cased and split, for the recaps' "new this period" counts. */

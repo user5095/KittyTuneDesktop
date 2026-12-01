@@ -88,7 +88,7 @@ class MprisService(
     // Preserve D-Bus command order and keep player mutations from running concurrently.
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val actions = Channel<() -> Unit>(Channel.UNLIMITED)
-    private val actionWorker = serviceScope.launch {
+    private val actionWorker = serviceScope.launch(Dispatchers.Main) {
         for (action in actions) {
             runCatching { action() }.onFailure { e ->
                 println("MPRIS action failed: ${e.message}")
@@ -617,19 +617,15 @@ class MprisService(
                 return meta
             }
             meta["mpris:trackid"] = Variant(DBusPath(trackObjectPath(track.id)), "o")
-            meta["xesam:title"] = Variant(track.title ?: "", "s")
+            meta["xesam:title"] = Variant(track.displayTitle.orEmpty(), "s")
             val artist = track.displayArtist.ifBlank { track.user?.username.orEmpty() }
             if (artist.isNotBlank()) meta["xesam:artist"] = Variant(arrayOf(artist), "as")
             val albumArtist = track.publisherMetadata?.artist?.takeIf { it.isNotBlank() }
             if (!albumArtist.isNullOrBlank()) meta["xesam:albumArtist"] = Variant(arrayOf(albumArtist), "as")
-            val album = track.publisherMetadata?.albumTitle ?: track.publisherMetadata?.releaseTitle
+            val album = track.displayAlbumTitle
             if (!album.isNullOrBlank()) meta["xesam:album"] = Variant(album, "s")
             track.permalinkUrl?.takeIf { it.isNotBlank() }?.let { meta["xesam:url"] = Variant(it, "s") }
-            // Local covers must remain literal paths: the SoundCloud size substitution in
-            // fullResArtwork would also rename files/directories containing "large".
-            val artwork = track.artworkUrl?.takeIf { File(it).isAbsolute || it.startsWith("file:") }
-                ?: track.fullResArtwork
-            (artworkUri(artwork) ?: fallbackArtworkUri)?.let { meta["mpris:artUrl"] = Variant(it, "s") }
+            (artworkUri(track.fullResArtwork) ?: fallbackArtworkUri)?.let { meta["mpris:artUrl"] = Variant(it, "s") }
             val effectiveDurationMs = durationMsOverride ?: track.effectiveFullDurationMs ?: track.durationMs
             effectiveDurationMs?.takeIf { it > 0 }?.let { meta["mpris:length"] = Variant(it * 1000L, "x") }
             return meta

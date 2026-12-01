@@ -165,6 +165,8 @@ object AppBootstrap {
         // 2. Language (mirrors KittyTuneApp locale setup).
         Strings.appLanguage = PlayerPreferences().getAppLanguage().code
 
+        com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl =
+            com.alananasss.kittytune.data.TokenManager.activeAccountAvatarUrl()
         // A first launch gets protected tracks from the DRM settings and the assistant like everything else; the
         // "they are here" card is for people updating from a version without them. Decided before the setup
         // screens run, since finishing them is what marks the install as no longer new.
@@ -188,6 +190,7 @@ object AppBootstrap {
         // The Kitty pet follows playback from the start (it gets hungry, sad, sleepy on its own),
         // whether or not its window is shown.
         com.alananasss.kittytune.ui.pet.PetState.start()
+        com.alananasss.kittytune.ui.pet.PetStreak.start()
 
         // The sync listener. It opens a port on the local network, so it stays off until there is a
         // reason for it — which is a device having been paired. Pairing turns it on; an install that
@@ -199,12 +202,11 @@ object AppBootstrap {
         // Paired once, in step from then on. Costs nothing until something is paired.
         if (!com.alananasss.kittytune.data.sync.SyncPeers.isEmpty()) {
             com.alananasss.kittytune.data.sync.SyncScheduler.start()
-            // Anything the log holds that the statistics table is missing goes back in. The marks advance
-            // when events are merged, not when their rows land, so a failed or cancelled insert used to lose
-            // listens the peer would never send again (issue #33).
-            scope.launch {
-                com.alananasss.kittytune.data.sync.SyncApply.reconcile()
-            }
+        }
+        // The journal can recover listens even with the other device disconnected or unpaired.
+        scope.launch {
+            runCatching { com.alananasss.kittytune.data.sync.SyncApply.reconcile() }
+                .onFailure { System.err.println("Sync: could not recover listening statistics: ${it.message}") }
         }
 
         // 4. Player + session keep-alive.

@@ -167,14 +167,18 @@ object SpotifyRepository {
     internal fun extractRadioPlaylistId(body: String): String? =
         Regex("spotify:playlist:(37i9dQZF[a-zA-Z0-9]+)").find(body)?.groupValues?.get(1)
 
-    /**
-     * Picks Spotify's own editorial radio playlists out of search results, best first.
-     * User playlists named "<x> Radio" are ignored: they used to win and starve the mix.
-     */
-    internal fun officialRadioCandidates(playlists: List<SpotifyPlaylist>, requiredName: String?): List<SpotifyPlaylist> {
-        val wanted = requiredName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-        val official = playlists.filter { it.ownerName == "Spotify" && it.id.startsWith("37i9dQZF") }
-        return official.filter { wanted == null || it.name.lowercase().contains(wanted) }.ifEmpty { official }
+    internal fun officialRadioCandidates(playlists: List<SpotifyPlaylist>, requiredName: String): List<SpotifyPlaylist> {
+        val wanted = requiredName.trim()
+        if (wanted.isEmpty()) return emptyList()
+        return playlists.filter { playlist ->
+            playlist.ownerName == "Spotify" &&
+                playlist.id.startsWith("37i9dQZF") &&
+                playlist.name.contains(wanted, ignoreCase = true) &&
+                !playlist.name.startsWith("This Is ", ignoreCase = true) &&
+                (playlist.id.startsWith("37i9dQZF1E8") ||
+                    playlist.id.startsWith("37i9dQZF1E4") ||
+                    playlist.name.trimEnd().endsWith(" Radio", ignoreCase = true))
+        }
     }
 
     /**
@@ -183,7 +187,7 @@ object SpotifyRepository {
      * seed_to_playlist is invisible to the anonymous web-player token, while the public
      * editorial radios of the same name do load.
      */
-    private suspend fun findOfficialRadioPlaylist(query: String, requiredName: String? = null): SpotifyPlaylist? {
+    private suspend fun findOfficialRadioPlaylist(query: String, requiredName: String): SpotifyPlaylist? {
         val results = runCatching { search(query, limit = 20) }.getOrNull() ?: return null
         // Up to three candidates: the first one occasionally resolves to a regional variant.
         for (candidate in officialRadioCandidates(results.playlists, requiredName).take(3)) {
@@ -191,6 +195,15 @@ object SpotifyRepository {
             if (full.tracks.isNotEmpty()) return full
         }
         return null
+    }
+
+    private val extractedColorsCache = BoundedCache<String, SpotifyColors>(256)
+
+    /** Synchronous cache lookup for pre-extracted Spotify artwork colors. */
+    fun cachedExtractedColors(artworkUrl: String?): SpotifyColors? {
+        if (artworkUrl.isNullOrBlank()) return null
+        val imageId = Regex("/image/([a-f0-9]+)").find(artworkUrl)?.groupValues?.get(1) ?: return null
+        return extractedColorsCache[imageId]
     }
 
     /**
@@ -201,6 +214,7 @@ object SpotifyRepository {
     suspend fun getExtractedColors(artworkUrl: String?): SpotifyColors? {
         if (artworkUrl.isNullOrBlank()) return null
         val imageId = Regex("/image/([a-f0-9]+)").find(artworkUrl)?.groupValues?.get(1) ?: return null
+        extractedColorsCache[imageId]?.let { return it }
         return try {
             val extracted = fetchPathfinderData(
                 SpotifyPathfinderApi.buildExtractedColorsUrl(listOf("spotify:image:$imageId"))
@@ -217,7 +231,7 @@ object SpotifyRepository {
                 dark = hex(extracted.optJSONObject("colorDark")) ?: raw,
                 light = hex(extracted.optJSONObject("colorLight")) ?: raw,
                 isFallback = extracted.optJSONObject("colorRaw")?.optBoolean("isFallback", false) == true
-            )
+            ).also { extractedColorsCache[imageId] = it }
         } catch (e: Exception) {
             Logger.w(TAG, "Failed to extract cover colors: ${e.message}")
             null
@@ -408,8 +422,7 @@ object SpotifyRepository {
      * it, and the cache keeps it to once per artist.
      */
     suspend fun getArtistAvatar(artistId: String): String? {
-        val cleanId = extractId(artistId)
-        if (cleanId.isBlank()) return null
+        val cleanId = spotifyEntityId(artistId, "artist") ?: return null
         artistAvatarCache[cleanId]?.let { return it }
         val avatar = getArtist(cleanId)?.avatarUrl?.takeIf { it.isNotBlank() } ?: return null
         artistAvatarCache[cleanId] = avatar
@@ -473,6 +486,8 @@ object SpotifyRepository {
         return try {
             val artistUnion = fetchPathfinderData(SpotifyPathfinderApi.buildArtistUrl(cleanId))
                 ?.optJSONObject("artistUnion") ?: return null
+            val uri = artistUnion.optString("uri")
+            if (uri.isNotBlank() && spotifyEntityId(uri, "artist") != cleanId) return null
 
             val profile = artistUnion.optJSONObject("profile")
             val name = profile?.optString("name") ?: "Unknown Artist"
@@ -858,20 +873,10 @@ object SpotifyRepository {
 
         if (isArtist) {
             val artist = getArtist(cleanId) ?: return null
-            if (artist.discoveredOn.isNotEmpty()) {
-                // Official editorial radios only: discoveredOn lists any playlist the artist
-                // appears in, and a user's "… Radio (90's hits)" compilation used to win.
-                val radioFromArtist = artist.discoveredOn.firstOrNull {
-                    it.id.startsWith("37i9dQZF1E4")
-                } ?: artist.discoveredOn.firstOrNull {
-                    it.ownerName == "Spotify" && it.name.contains("Radio", ignoreCase = true) &&
-                        !it.name.contains("This Is", ignoreCase = true)
-                } ?: artist.discoveredOn.firstOrNull { it.id.startsWith("37i9dQZF") }
-
-                if (radioFromArtist != null) {
-                    val fullPlaylist = getPlaylist(radioFromArtist.id)
-                    if (fullPlaylist != null && fullPlaylist.tracks.isNotEmpty()) return fullPlaylist
-                }
+            val radioFromArtist = officialRadioCandidates(artist.discoveredOn, artist.name).firstOrNull()
+            if (radioFromArtist != null) {
+                val fullPlaylist = getPlaylist(radioFromArtist.id)
+                if (fullPlaylist != null && fullPlaylist.tracks.isNotEmpty()) return fullPlaylist
             }
 
             // "Artist Radio" and "This Is ..." editorial playlists, searched concurrently.
@@ -882,17 +887,13 @@ object SpotifyRepository {
                 ).awaitAll().flatMap { it.playlists }
             }
 
-            // Spotify-owned first: a user playlist named "<artist> Radio" could win otherwise.
-            val radioCandidate = candidates.firstOrNull {
-                it.ownerName == "Spotify" && it.id.startsWith("37i9dQZF1E4")
-            } ?: candidates.firstOrNull {
-                it.id.startsWith("37i9dQZF1E4") || (it.name.contains("Radio", ignoreCase = true)
-                    && it.name.contains(artist.name, ignoreCase = true))
-            } ?: candidates.firstOrNull { it.name.contains("This Is", ignoreCase = true) }
-                ?: candidates.firstOrNull { it.name.contains("Radio", ignoreCase = true) || it.id.startsWith("37i9dQZF") }
-
-            if (radioCandidate != null) {
-                val fullPlaylist = getPlaylist(radioCandidate.id)
+            val radioCandidate = officialRadioCandidates(candidates, artist.name).firstOrNull()
+            val thisIsCandidate = candidates.firstOrNull {
+                it.ownerName == "Spotify" && it.id.startsWith("37i9dQZF") &&
+                    it.name.equals("This Is ${artist.name}", ignoreCase = true)
+            }
+            for (candidate in listOfNotNull(radioCandidate, thisIsCandidate)) {
+                val fullPlaylist = getPlaylist(candidate.id)
                 if (fullPlaylist != null && fullPlaylist.tracks.isNotEmpty()) return fullPlaylist
             }
 
@@ -963,92 +964,17 @@ object SpotifyRepository {
     }
 
     suspend fun getCredits(trackId: String): SpotifyCredits? {
-        val cleanId = extractId(trackId)
-        if (cleanId.isBlank()) return null
+        val cleanId = spotifyEntityId(trackId, "track") ?: return null
         val url = "https://spclient.wg.spotify.com/track-credits-view/v0/experimental/$cleanId/credits"
-
         try {
-            val json = fetchJsonObject(url) ?: return null
-            val trackTitle = json.optString("trackTitle")
-            val trackUri = json.optString("trackUri")
-
-            val sourceNames = mutableListOf<String>()
-            val sourcesArr = json.optJSONArray("sourceNames")
-            if (sourcesArr != null) {
-                for (i in 0 until sourcesArr.length()) {
-                    val s = sourcesArr.optString(i)
-                    if (s.isNotBlank()) sourceNames.add(s)
-                }
-            }
-
-            val roles = mutableListOf<SpotifyCreditRole>()
-            val roleCreditsArr = json.optJSONArray("roleCredits")
-            if (roleCreditsArr != null) {
-                for (i in 0 until roleCreditsArr.length()) {
-                    val roleObj = roleCreditsArr.optJSONObject(i) ?: continue
-                    val roleTitle = roleObj.optString("roleTitle")
-                    val artistsList = mutableListOf<SpotifyCreditArtist>()
-                    val artistsArr = roleObj.optJSONArray("artists")
-                    if (artistsArr != null) {
-                        for (j in 0 until artistsArr.length()) {
-                            val artObj = artistsArr.optJSONObject(j) ?: continue
-                            val name = artObj.optString("name")
-                            val uri = artObj.optString("uri")
-                            val id = extractId(uri)
-                            val img = artObj.optStringOrNull("imageUri")?.let { spotifyImageUrl(it) }
-                            val subroles = mutableListOf<String>()
-                            val subArr = artObj.optJSONArray("subroles")
-                            if (subArr != null) {
-                                for (k in 0 until subArr.length()) {
-                                    val sub = subArr.optString(k)
-                                    if (sub.isNotBlank()) subroles.add(sub)
-                                }
-                            }
-                            if (name.isNotBlank()) {
-                                artistsList.add(
-                                    SpotifyCreditArtist(
-                                        id = id,
-                                        name = name,
-                                        uri = uri,
-                                        imageUri = img,
-                                        subroles = subroles
-                                    )
-                                )
-                            }
-                        }
-                    }
-                    val mergedArtists = mutableListOf<SpotifyCreditArtist>()
-                    for (art in artistsList) {
-                        val existingIdx = mergedArtists.indexOfFirst {
-                            (it.id.isNotBlank() && it.id == art.id) ||
-                            (it.name.isNotBlank() && it.name.equals(art.name, ignoreCase = true))
-                        }
-                        if (existingIdx >= 0) {
-                            val existing = mergedArtists[existingIdx]
-                            mergedArtists[existingIdx] = existing.copy(
-                                subroles = (existing.subroles + art.subroles).distinct(),
-                                imageUri = existing.imageUri ?: art.imageUri
-                            )
-                        } else {
-                            mergedArtists.add(art)
-                        }
-                    }
-                    roles.add(SpotifyCreditRole(roleTitle = roleTitle, artists = mergedArtists))
-                }
-            }
-
-            return SpotifyCredits(
-                trackTitle = trackTitle,
-                trackUri = trackUri,
-                roles = roles,
-                sourceNames = sourceNames
-            )
+            fetchJsonObject(url)?.let { parseSpotifyCredits(cleanId, it) }?.let { return it }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             Logger.e(TAG, "Failed to fetch Spotify credits for $trackId: ${e.message}")
         }
 
-        // Fallback: derive minimal credits from the track itself.
-        val track = getTrack(cleanId) ?: return null
+        val track = getTrack(cleanId)?.takeIf { it.id == cleanId } ?: return null
         val fallbackRoles = mutableListOf<SpotifyCreditRole>()
         if (track.artists.isNotEmpty()) {
             val perfArtists = track.artists.mapIndexed { idx, art ->
@@ -1263,15 +1189,3 @@ object SpotifyRepository {
  */
 private fun org.json.JSONObject.optStringOrNull(key: String): String? =
     optString(key).takeIf { it.isNotBlank() && it != "null" }
-
-/**
- * The credits endpoint returns performer images as `spotify:image:<hash>` URNs, not URLs, so an
- * image loader given one straight has nothing to fetch — which is why the Performers list showed
- * placeholder silhouettes while the names loaded fine. Turns whatever form arrives into a URL.
- */
-private fun spotifyImageUrl(raw: String): String? = when {
-    raw.startsWith("http", ignoreCase = true) -> raw
-    raw.startsWith("spotify:image:") -> "https://i.scdn.co/image/" + raw.removePrefix("spotify:image:")
-    raw.matches(Regex("[0-9a-fA-F]{16,}")) -> "https://i.scdn.co/image/$raw"
-    else -> null
-}

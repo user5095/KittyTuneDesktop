@@ -31,6 +31,7 @@ import com.alananasss.kittytune.ui.icons.Icon
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -39,6 +40,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -77,11 +82,15 @@ data class AudioFxDefinition(
     val onSecondaryClick: ((PlayerViewModel) -> Unit)? = null,
     /** Drawn in the error colours while on: an effect that can hurt, not one of the ordinary kind. */
     val isDanger: Boolean = false,
+    val presetName: String? = null,
 )
+
+private fun AudioFxDefinition.title(): String = presetName ?: str(titleKey)
 
 /** What the effect does on hover, and how to reach its settings when it has any. */
 @Composable
 private fun AudioFxDefinition.tooltip(): String {
+    presetName?.let { return it }
     val description = str("effect_tip_$id")
     return if (onOpenDialog != null) "$description\n${str("effect_tip_adjust")}" else description
 }
@@ -94,6 +103,7 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
     var showBassBoostDialog by remember { mutableStateOf(false) }
     var showEarrapeDialog by remember { mutableStateOf(false) }
     var showEarrapeWarning by remember { mutableStateOf(false) }
+    var presetAwaitingWarning by remember { mutableStateOf<String?>(null) }
     var showEightDDialog by remember { mutableStateOf(false) }
     var showMuffledDialog by remember { mutableStateOf(false) }
     var showReverbDialog by remember { mutableStateOf(false) }
@@ -126,6 +136,9 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
     var showAsmrVocalDialog by remember { mutableStateOf(false) }
     var showNightDriveDialog by remember { mutableStateOf(false) }
     var showStudioEditSheet by remember { mutableStateOf(false) }
+    var explorerFilter by remember { mutableStateOf(AudioFxFilter.ALL) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var showExportDialog by remember { mutableStateOf(false) }
 
     val allEffects = remember {
         listOf(
@@ -448,16 +461,20 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
 
     // Every effect runs on protected tracks too: the CDM hands back plaintext samples, so the
     // whole DSP chain is in the path.
+    // Saved presets have their own cards above; the grid and the full list hold effects.
     val availableEffects = allEffects
     val pinnedTiles = remember(viewModel.pinnedAudioFx, availableEffects) {
         viewModel.pinnedAudioFx.mapNotNull { id -> availableEffects.find { it.id == id } }
     }
 
     if (showStudioEditSheet) {
-        AudioFxStudioSheet(
+        AudioFxExplorer(
             viewModel = viewModel,
-            allEffects = availableEffects,
-            onDismiss = { showStudioEditSheet = false }
+            effects = allEffects,
+            initialFilter = explorerFilter,
+            onToggle = { fx -> fx.onToggle(viewModel) { showEarrapeWarning = true } },
+            onDismiss = { showStudioEditSheet = false },
+            modifier = modifier,
         )
     } else {
         Column(
@@ -470,9 +487,20 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
             // The tab already says what this is, so the speed card leads (issue #66).
             SpeedCard(viewModel, allowPitch = true)
             Spacer(Modifier.height(24.dp))
+            // With nothing saved the section would only hold a hint; the Save button at the bottom is enough.
+            AudioFxPresetsSection(
+                viewModel = viewModel,
+                onNeedsEarrapeWarning = { name ->
+                    presetAwaitingWarning = name
+                    showEarrapeWarning = true
+                },
+                showSaveDialog = showSavePresetDialog,
+                onDismissSaveDialog = { showSavePresetDialog = false },
+            )
+            if (viewModel.audioFxPresets.isNotEmpty()) Spacer(Modifier.height(24.dp))
 
             // Special Effects Header
-            val activeCount = availableEffects.count { it.isActive(viewModel.effectsState) }
+            val activeCount = allEffects.count { it.isActive(viewModel.effectsState) }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -488,17 +516,29 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        if (activeCount > 0) {
-                            Spacer(Modifier.width(8.dp))
-                            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
-                                Text(
-                                    str("fx_active_count", activeCount),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                )
-                            }
+                        val badgeAlpha by animateFloatAsState(
+                            targetValue = if (activeCount > 0) 1f else 0f,
+                            label = "badgeAlpha"
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Surface(
+                            onClick = {
+                                if (activeCount > 0) {
+                                    explorerFilter = AudioFxFilter.ACTIVE
+                                    showStudioEditSheet = true
+                                }
+                            },
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.alpha(badgeAlpha),
+                        ) {
+                            Text(
+                                if (activeCount > 0) str("fx_active_count", activeCount) else str("fx_active_count", 0),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
                         }
                     }
                     Spacer(Modifier.height(2.dp))
@@ -509,23 +549,27 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
                     )
                 }
 
-                if (activeCount > 0) {
-                    Tip(str("btn_reset")) {
-                        IconButton(
-                            onClick = { viewModel.resetAllEffects() },
-                            shapes = IconButtonDefaults.shapes(),
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.RestartAlt,
-                                contentDescription = str("btn_reset"),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+                val resetAlpha by animateFloatAsState(
+                    targetValue = if (activeCount > 0) 1f else 0f,
+                    label = "resetAlpha"
+                )
+                Tip(str("btn_reset")) {
+                    IconButton(
+                        onClick = { viewModel.resetAllEffects() },
+                        shapes = IconButtonDefaults.shapes(),
+                        enabled = activeCount > 0,
+                        modifier = Modifier.size(36.dp).alpha(resetAlpha)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestartAlt,
+                            contentDescription = str("btn_reset"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
+
 
             if (pinnedTiles.isEmpty()) {
                 Box(
@@ -554,17 +598,20 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             rowItems.forEach { fx ->
-                                FxTile(
-                                    label = str(fx.titleKey),
-                                    icon = fx.icon,
-                                    isActive = fx.isActive(viewModel.effectsState),
-                                    onClick = { fx.onToggle(viewModel) { showEarrapeWarning = true } },
-                                    onLongClick = fx.onOpenDialog,
-                                    onSecondaryClick = fx.onSecondaryClick?.let { { it(viewModel) } },
-                                    modifier = if (rowItems.size == 1) Modifier.fillMaxWidth() else Modifier.weight(1f),
-                                    isDanger = fx.isDanger,
-                                    tooltip = fx.tooltip(),
-                                )
+                                key(fx.id) {
+                                    val isActive = fx.isActive(viewModel.effectsState)
+                                    FxTile(
+                                        label = fx.title(),
+                                        icon = fx.icon,
+                                        isActive = isActive,
+                                        onClick = { fx.onToggle(viewModel) { showEarrapeWarning = true } },
+                                        onLongClick = fx.onOpenDialog,
+                                        onSecondaryClick = fx.onSecondaryClick?.let { { it(viewModel) } },
+                                        modifier = if (rowItems.size == 1) Modifier.fillMaxWidth() else Modifier.weight(1f),
+                                        isDanger = fx.isDanger,
+                                        tooltip = fx.tooltip(),
+                                    )
+                                }
                             }
                         }
                     }
@@ -573,56 +620,25 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
 
             Spacer(Modifier.height(14.dp))
 
-            FilledTonalButton(
-                onClick = { showStudioEditSheet = true },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp),
-                shapes = ButtonShapes(RoundedCornerShape(20.dp), RoundedCornerShape(14.dp)),
-                colors = ButtonDefaults.filledTonalButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
-                ),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.DashboardCustomize,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = str("btn_explore_all_effects"),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.size(26.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Text(
-                                text = "${pinnedTiles.size}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-                }
-            }
+            AudioFxExportCard(viewModel, allEffects, onOpen = { showExportDialog = true })
+            Spacer(Modifier.height(10.dp))
+
+            AudioFxActionsRow(
+                onSave = { showSavePresetDialog = true },
+                onExplore = {
+                    explorerFilter = AudioFxFilter.ALL
+                    showStudioEditSheet = true
+                },
+            )
         }
     }
 
     // ── Dialogs ──
+    AudioFxExportNotifier()
+    if (showExportDialog) {
+        AudioFxExportDialog(viewModel, allEffects, onDismiss = { showExportDialog = false })
+    }
+
     if (showBassBoostDialog) {
         BassBoostDialog(viewModel = viewModel, onDismiss = { showBassBoostDialog = false })
     }
@@ -632,7 +648,17 @@ fun EffectsPanel(viewModel: PlayerViewModel, modifier: Modifier = Modifier) {
     }
 
     if (showEarrapeWarning) {
-        EarrapeWarningDialog(viewModel = viewModel, onDismiss = { showEarrapeWarning = false })
+        EarrapeWarningDialog(
+            viewModel = viewModel,
+            onConfirm = {
+                val presetName = presetAwaitingWarning
+                if (presetName == null) viewModel.toggleEarrape() else viewModel.toggleAudioFxPreset(presetName)
+            },
+            onDismiss = {
+                showEarrapeWarning = false
+                presetAwaitingWarning = null
+            },
+        )
     }
 
     if (showEightDDialog) {
@@ -783,19 +809,28 @@ fun FxTile(
     tooltip: String = "",
 ) {
     val scheme = MaterialTheme.colorScheme
-    val activeContainer = if (isDanger) scheme.errorContainer else scheme.primaryContainer
-    val activeContent = if (isDanger) scheme.onErrorContainer else scheme.onPrimaryContainer
-    val containerColor by animateColorAsState(
-        targetValue = if (isActive) activeContainer else scheme.surfaceContainerHigh,
-        animationSpec = tween(250), label = "containerColor"
+    val activeContainer = if (isDanger) scheme.errorContainer else scheme.secondaryContainer
+    val activeContent = if (isDanger) scheme.onErrorContainer else scheme.onSecondaryContainer
+    val containerColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isActive,
+        selectedColor = activeContainer,
+        unselectedColor = scheme.surfaceContainerHigh,
+        animationSpec = tween(250),
+        label = "containerColor",
     )
-    val contentColor by animateColorAsState(
-        targetValue = if (isActive) activeContent else scheme.onSurface,
-        animationSpec = tween(250), label = "contentColor"
+    val contentColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isActive,
+        selectedColor = activeContent,
+        unselectedColor = scheme.onSurface,
+        animationSpec = tween(250),
+        label = "contentColor",
     )
-    val iconColor by animateColorAsState(
-        targetValue = if (isActive) activeContent else scheme.onSurfaceVariant,
-        animationSpec = tween(250), label = "iconColor"
+    val iconColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isActive,
+        selectedColor = activeContent,
+        unselectedColor = scheme.onSurfaceVariant,
+        animationSpec = tween(250),
+        label = "iconColor",
     )
     val iconScale by animateFloatAsState(
         targetValue = if (isActive) 1.12f else 1f,
@@ -838,6 +873,15 @@ fun FxTile(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(88.dp)
+                    .semantics {
+                        selected = isActive
+                        if (onLongClick != null) {
+                            this.onLongClick {
+                                onLongClick()
+                                true
+                            }
+                        }
+                    }
                     .onClick(matcher = PointerMatcher.mouse(PointerButton.Secondary)) {
                         if (onSecondaryClick != null) {
                             onSecondaryClick()
@@ -916,13 +960,19 @@ private fun SpeedCard(viewModel: PlayerViewModel, allowPitch: Boolean = true) {
                 }
             }
 
-            val pitchContainerColor by animateColorAsState(
-                targetValue = if (isPitchActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                label = "pitchContainer"
+            val pitchContainerColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+                selected = isPitchActive,
+                selectedColor = MaterialTheme.colorScheme.primary,
+                unselectedColor = MaterialTheme.colorScheme.surface,
+                animationSpec = spring(),
+                label = "pitchContainer",
             )
-            val pitchContentColor by animateColorAsState(
-                targetValue = if (isPitchActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                label = "pitchContent"
+            val pitchContentColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+                selected = isPitchActive,
+                selectedColor = MaterialTheme.colorScheme.onPrimary,
+                unselectedColor = MaterialTheme.colorScheme.onSurface,
+                animationSpec = spring(),
+                label = "pitchContent",
             )
             Surface(
                 onClick = { viewModel.togglePitchEnabled(!isPitchActive) },
@@ -962,138 +1012,6 @@ private fun formatSpeed(value: Float): String {
     val rounded = (value * 100).roundToInt() / 100f
     val text = if (rounded == rounded.toInt().toFloat()) "${rounded.toInt()}.0" else rounded.toString().trimEnd('0')
     return "$text×"
-}
-
-// ── AudioFxStudioSheet (Matching Android Studio Sheet) ──
-@Composable
-fun AudioFxStudioSheet(
-    viewModel: PlayerViewModel,
-    allEffects: List<AudioFxDefinition>,
-    onDismiss: () -> Unit
-) {
-    val scrollState = rememberScrollState()
-
-    val categories = remember(allEffects) {
-        listOf(
-            Triple("category_power_eq", Icons.Rounded.Bolt, allEffects.filter { it.categoryKey == "category_power_eq" }),
-            Triple("category_spatial", Icons.Rounded.SurroundSound, allEffects.filter { it.categoryKey == "category_spatial" }),
-            Triple("category_ambience_filters", Icons.Rounded.WaterDrop, allEffects.filter { it.categoryKey == "category_ambience_filters" }),
-            Triple("category_retro_vintage", Icons.Rounded.Radio, allEffects.filter { it.categoryKey == "category_retro_vintage" })
-        )
-    }
-
-    val pinnedDefs = remember(viewModel.pinnedAudioFx, allEffects) {
-        viewModel.pinnedAudioFx.mapNotNull { id -> allEffects.find { it.id == id } }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(horizontal = 24.dp)
-            .padding(top = 8.dp, bottom = 36.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = onDismiss,
-                shapes = IconButtonDefaults.shapes()
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurface
-                )
-            }
-
-            Surface(
-                onClick = { viewModel.resetPinnedAudioFx() },
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.surfaceContainerHighest,
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.RestartAlt,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = str("btn_reset"),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        Text(
-            text = str("edit_tiles_title"),
-            style = MaterialTheme.typography.headlineMedium,
-            fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = str("edit_tiles_subtitle"),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = str("audio_fx_long_press_hint"),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-        )
-
-        Spacer(Modifier.height(20.dp))
-
-        // Pinned Tiles Container
-        Surface(
-            shape = RoundedCornerShape(32.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.5f),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp)
-            ) {
-                DraggablePinnedTilesGrid(
-                    pinnedList = viewModel.pinnedAudioFx,
-                    allEffects = allEffects,
-                    viewModel = viewModel,
-                    onRemoveFx = { fxId ->
-                        viewModel.togglePinAudioFx(fxId)
-                    }
-                )
-            }
-        }
-
-        Spacer(Modifier.height(28.dp))
-
-        categories.forEach { (catKey, catIcon, fxList) ->
-            if (fxList.isNotEmpty()) {
-                AvailableCategorySection(
-                    categoryTitleKey = catKey,
-                    categoryIcon = catIcon,
-                    effects = fxList,
-                    viewModel = viewModel,
-                    onToggleFx = { fxId -> viewModel.togglePinAudioFx(fxId) }
-                )
-            }
-        }
-    }
 }
 
 @Composable
@@ -1264,18 +1182,22 @@ fun ActiveQSTile(
     modifier: Modifier = Modifier
 ) {
     val scheme = MaterialTheme.colorScheme
-    val activeColor = if (fx.isDanger) scheme.errorContainer else scheme.primaryContainer
-    val activeContentColor = if (fx.isDanger) scheme.onErrorContainer else scheme.onPrimaryContainer
+    val activeColor = if (fx.isDanger) scheme.errorContainer else scheme.secondaryContainer
+    val activeContentColor = if (fx.isDanger) scheme.onErrorContainer else scheme.onSecondaryContainer
 
-    val containerColor by animateColorAsState(
-        targetValue = if (isActive) activeColor else MaterialTheme.colorScheme.surfaceContainerHighest,
+    val containerColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isActive,
+        selectedColor = activeColor,
+        unselectedColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         animationSpec = tween(250),
-        label = "activeContainerColor"
+        label = "activeContainerColor",
     )
-    val contentColor by animateColorAsState(
-        targetValue = if (isActive) activeContentColor else MaterialTheme.colorScheme.onSurface,
+    val contentColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isActive,
+        selectedColor = activeContentColor,
+        unselectedColor = MaterialTheme.colorScheme.onSurface,
         animationSpec = tween(250),
-        label = "activeContentColor"
+        label = "activeContentColor",
     )
 
     Surface(
@@ -1311,7 +1233,7 @@ fun ActiveQSTile(
                 }
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    text = str(fx.titleKey),
+                    text = fx.title(),
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
@@ -1322,7 +1244,7 @@ fun ActiveQSTile(
             IconButton(
                 onClick = onRemove,
                 shapes = IconButtonDefaults.shapes(),
-                modifier = Modifier.size(30.dp)
+                modifier = Modifier.size(30.dp).testTag("audio-fx-remove-${fx.id}")
             ) {
                 Surface(
                     shape = CircleShape,
@@ -1333,7 +1255,7 @@ fun ActiveQSTile(
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.Remove,
-                            contentDescription = null,
+                            contentDescription = str("menu_remove"),
                             modifier = Modifier.size(14.dp)
                         )
                     }
@@ -1344,146 +1266,6 @@ fun ActiveQSTile(
 }
 
 // ── AvailableCategorySection (Matching Android Category Section) ──
-@Composable
-fun AvailableCategorySection(
-    categoryTitleKey: String,
-    categoryIcon: ImageVector,
-    effects: List<AudioFxDefinition>,
-    viewModel: PlayerViewModel,
-    onToggleFx: (String) -> Unit
-) {
-    Column(modifier = Modifier.fillMaxWidth().padding(bottom = 20.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(start = 4.dp, bottom = 12.dp)
-        ) {
-            Icon(
-                imageVector = categoryIcon,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(20.dp)
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = str(categoryTitleKey),
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        Column(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            effects.chunked(2).forEach { rowItems ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    rowItems.forEach { fx ->
-                        val isPinned = viewModel.isAudioFxPinned(fx.id)
-                        AvailableTile(
-                            fx = fx,
-                            isPinned = isPinned,
-                            onClick = { onToggleFx(fx.id) },
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    if (rowItems.size == 1) {
-                        Spacer(Modifier.weight(1f))
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ── AvailableTile (Matching Android AvailableTile) ──
-@Composable
-fun AvailableTile(
-    fx: AudioFxDefinition,
-    isPinned: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val containerColor by animateColorAsState(
-        targetValue = if (isPinned) MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surfaceContainerHighest,
-        animationSpec = tween(250),
-        label = "availContainerColor"
-    )
-    val contentColor by animateColorAsState(
-        targetValue = if (isPinned) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f) else MaterialTheme.colorScheme.onSurface,
-        animationSpec = tween(250),
-        label = "availContentColor"
-    )
-
-    Box(modifier) {
-        Tip(str("effect_tip_${fx.id}")) {
-            Surface(
-                onClick = onClick,
-                shape = RoundedCornerShape(22.dp),
-                color = containerColor,
-                contentColor = contentColor,
-                modifier = Modifier.fillMaxWidth().height(72.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = if (isPinned) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = fx.icon,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp),
-                                    tint = if (isPinned) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f) else MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = str(fx.titleKey),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    Surface(
-                        shape = CircleShape,
-                        color = if (isPinned) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.primary,
-                        contentColor = if (isPinned) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(24.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (isPinned) Icons.Rounded.Check else Icons.Rounded.Add,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ── Complete Dialog Suite (Matching Android exactly) ──
-
 @Composable
 private fun BassBoostDialog(viewModel: PlayerViewModel, onDismiss: () -> Unit) {
     EscapableAlertDialog(
@@ -1597,7 +1379,7 @@ private fun EarrapeDialog(viewModel: PlayerViewModel, onShowWarning: () -> Unit,
 }
 
 @Composable
-private fun EarrapeWarningDialog(viewModel: PlayerViewModel, onDismiss: () -> Unit) {
+private fun EarrapeWarningDialog(viewModel: PlayerViewModel, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     var countdown by remember { mutableStateOf(5) }
     LaunchedEffect(Unit) {
         while (countdown > 0) {
@@ -1613,7 +1395,7 @@ private fun EarrapeWarningDialog(viewModel: PlayerViewModel, onDismiss: () -> Un
             TextButton(shapes = ButtonDefaults.shapes(),
                 onClick = {
                     viewModel.setHasSeenEarrapeWarning(true)
-                    viewModel.toggleEarrape()
+                    onConfirm()
                     onDismiss()
                 },
                 enabled = countdown == 0
@@ -2064,7 +1846,7 @@ private fun VocalRemoverDialog(viewModel: PlayerViewModel, onDismiss: () -> Unit
                                                 Icon(
                                                     imageVector = Icons.Rounded.AutoAwesome,
                                                     contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    tint = if (isReady && !isProcessing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
                                                     modifier = Modifier.size(18.dp),
                                                 )
                                                 Text(
@@ -2149,7 +1931,7 @@ private fun VocalRemoverDialog(viewModel: PlayerViewModel, onDismiss: () -> Unit
                                         Icon(
                                             imageVector = Icons.Rounded.Verified,
                                             contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary,
+                                            tint = if (isReady && !isProcessing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.size(22.dp),
                                         )
                                         Column {
@@ -2405,7 +2187,7 @@ private fun VocalBoostDialog(viewModel: PlayerViewModel, onDismiss: () -> Unit) 
                                             Icon(
                                                 imageVector = Icons.Rounded.AutoAwesome,
                                                 contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
+                                                tint = if (isReady && !isProcessing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
                                                 modifier = Modifier.size(18.dp),
                                             )
                                             Text(
@@ -2490,7 +2272,7 @@ private fun VocalBoostDialog(viewModel: PlayerViewModel, onDismiss: () -> Unit) 
                                     Icon(
                                         imageVector = Icons.Rounded.Verified,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
+                                        tint = if (isReady && !isProcessing) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(22.dp),
                                     )
                                     Column {

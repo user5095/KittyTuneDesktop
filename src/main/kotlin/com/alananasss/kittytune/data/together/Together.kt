@@ -1,14 +1,19 @@
 package com.alananasss.kittytune.data.together
 
 import com.alananasss.kittytune.core.Prefs
+import com.alananasss.kittytune.domain.Track
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
@@ -19,6 +24,7 @@ interface TogetherPlayer {
     fun sharedCurrent(): SharedTrack?
     fun sharedPositionMs(): Long
     fun sharedIsPlaying(): Boolean
+    fun sharedPlaybackForSync(): TogetherSyncPlayback? = null
     fun sharedUpcoming(): List<SharedTrack>
     fun sharedAutomix(): Boolean
 
@@ -30,6 +36,7 @@ interface TogetherPlayer {
 
     /** The host's side of "play this next": after the song playing, after earlier requests. */
     fun hostPlayNext(track: SharedTrack)
+    fun hostPlayNext(tracks: List<SharedTrack>) = tracks.forEach(::hostPlayNext)
 
     /** The host plays [tracks] from [index], for starting the playlist or a suggestion. */
     fun hostPlay(tracks: List<SharedTrack>, index: Int)
@@ -52,9 +59,15 @@ object Together {
     /** A shared playlist this listener has, with its tracks as last seen, so it survives nobody being online. */
     data class Saved(val code: String, val name: String, val createdAt: Long, val tracks: List<SharedTrack> = emptyList())
 
-    data class Member(val id: String, val name: String, val isListening: Boolean, val lastSeen: Long)
+    data class Member(
+        val id: String,
+        val name: String,
+        val isListening: Boolean,
+        val lastSeen: Long,
+        val avatarUrl: String? = null,
+    )
 
-    data class Suggestion(val track: SharedTrack, val byName: String, val from: String)
+    data class Suggestion(val track: SharedTrack, val byName: String, val from: String, val forQueue: Boolean = false)
 
     /** Everything known about one shared playlist. */
     data class Room(
@@ -72,19 +85,43 @@ object Together {
         val automix: Boolean = false,
         val suggestions: List<Suggestion> = emptyList(),
         val queueVersion: Int = 0,
+        val hostLocked: Boolean = false,
+        val positionMs: Long = 0L,
+        val stateReceivedAt: Long = 0L,
+        val lastStateSentAt: Long = 0L,
+        internal val syncStateHostId: String? = null,
+        internal val syncTravelMs: Long = 0L,
     ) {
         val listeners: List<Member> get() = members.values.filter { it.isListening && System.currentTimeMillis() - it.lastSeen < PRESENCE_TIMEOUT_MS }
         val hasLiveHost: Boolean get() = hostId != null && System.currentTimeMillis() - hostSeenAt < HOST_TIMEOUT_MS
+        val hostDisplayName: String?
+            get() = hostId?.let { id ->
+                if (id == memberId) myName else members[id]?.name
+            }?.takeIf { it.isNotBlank() }
+
+        fun currentPositionMs(now: Long = System.currentTimeMillis()): Long {
+            val dur = nowPlaying?.durationMs?.takeIf { it > 0L }
+            val raw = if (isPlaying && stateReceivedAt > 0L) {
+                positionMs + (now - stateReceivedAt).coerceAtLeast(0L)
+            } else {
+                positionMs
+            }
+            return if (dur != null) raw.coerceIn(0L, dur) else raw.coerceAtLeast(0L)
+        }
     }
 
     private const val KEY_SAVED = "together_saved"
     private const val KEY_MEMBER_ID = "together_member_id"
     private const val KEY_NAME = "together_name"
+    private const val KEY_LIVE_CODE = "together_live_code"
+    private const val KEY_HOST_LOCKED = "together_host_locked"
     private const val PRESENCE_TIMEOUT_MS = 25_000L
     private const val HOST_TIMEOUT_MS = 20_000L
     private const val HELLO_EVERY_MS = 8_000L
     private const val STATE_EVERY_MS = 4_000L
     private const val SETTLE_BEFORE_STATE_MS = 150L
+    private const val FAST_SYNC_RETRY_MS = 400L
+    private const val STALE_SNAPSHOT_MS = 60_000L
 
     /** What the quickest trip is taken to cost, as the floor itself holds only the clocks' difference. */
     private const val TYPICAL_TRIP_MS = 120L
@@ -92,21 +129,68 @@ object Together {
     /** The longest a message in flight is allowed to add to the host's position. */
     private const val MAX_FLIGHT_MS = 3_000L
     private const val MAX_SHARED_UPCOMING = 30
+    private const val PLAY_NEXT_BATCH_SIZE = 48
 
     private val gson = Gson()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    val memberId: String = Prefs.getString(KEY_MEMBER_ID, null) ?: java.util.UUID.randomUUID().toString().also { Prefs.putString(KEY_MEMBER_ID, it) }
+    val memberId: String by lazy {
+        Prefs.getString(KEY_MEMBER_ID, null)
+            ?: java.util.UUID.randomUUID().toString().also { Prefs.putString(KEY_MEMBER_ID, it) }
+    }
 
     var myName: String
-        get() = Prefs.getString(KEY_NAME, null)?.takeIf { it.isNotBlank() } ?: defaultName
+        get() = displayName("Listener")
         set(value) = Prefs.putString(KEY_NAME, value.trim())
 
     /** Filled in by the app with the signed-in account's name. */
     @Volatile
-    var defaultName: String = "Listener"
+    var defaultName: String? = null
+
+    fun displayName(fallback: String): String =
+        Prefs.getString(KEY_NAME, null)?.takeIf { it.isNotBlank() }
+            ?: defaultName?.takeIf { it.isNotBlank() }
+            ?: fallback
+
+    private val _myAvatarUrl = MutableStateFlow<String?>(null)
+    val myAvatarUrlFlow: StateFlow<String?> = _myAvatarUrl.asStateFlow()
+
+    @Volatile
+    var soundCloudAvatarUrl: String? = null
+        set(value) {
+            field = value
+            _myAvatarUrl.value = myAvatarUrl
+        }
+
+    @Volatile
+    var discordAvatarUrl: String? = null
+        set(value) {
+            field = value
+            _myAvatarUrl.value = myAvatarUrl
+        }
+
+    val myAvatarUrl: String?
+        get() {
+            val sc = soundCloudAvatarUrl?.trim()
+            if (!sc.isNullOrEmpty() && sc.startsWith("https://") && !sc.contains("default_avatar", ignoreCase = true)) {
+                return sc.replace("-large", "-t200x200")
+            }
+            val dc = discordAvatarUrl?.trim()
+            if (!dc.isNullOrEmpty() && dc.startsWith("https://")) {
+                return dc
+            }
+            return null
+        }
+
+    private fun sanitizeAvatarUrl(url: String?): String? =
+        url?.trim()?.takeIf {
+            it.isNotEmpty() && it.startsWith("https://") && !it.contains("default_avatar", ignoreCase = true)
+        }
 
     private val relay by lazy { TogetherRelay("kt-" + memberId.take(12) + "-" + System.nanoTime().toString(36).takeLast(4)) }
+
+    private val _listenerJoined = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    internal val listenerJoined = _listenerJoined.asSharedFlow()
 
     private val _saved = MutableStateFlow(loadSaved())
     val saved: StateFlow<List<Saved>> = _saved.asStateFlow()
@@ -116,13 +200,32 @@ object Together {
 
     /** The playlist this listener is listening along in, if any. */
     private val _active = MutableStateFlow<String?>(null)
+    private val _reactions = MutableSharedFlow<TogetherReactionEvent>(
+        extraBufferCapacity = 128,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
+    internal val reactions = _reactions.asSharedFlow()
+    private val reactionLimiter = TogetherReactionLimiter()
     val active: StateFlow<String?> = _active.asStateFlow()
+
+    /** When true, remote listeners can listen along and suggest tracks, but cannot pause, skip, or take over host. */
+    private val _isHostLocked = MutableStateFlow(Prefs.getBoolean(KEY_HOST_LOCKED, false))
+    val isHostLocked: StateFlow<Boolean> = _isHostLocked.asStateFlow()
+
+    val personalLiveCode: String
+        get() = synchronized(this) {
+            Prefs.getString(KEY_LIVE_CODE, null)?.takeIf { it.length == TogetherWire.CODE_LENGTH }
+                ?: TogetherWire.newCode().also { minted ->
+                    Prefs.putString(KEY_LIVE_CODE, minted)
+                }
+        }
 
     val isConnected: StateFlow<Boolean> get() = relay.isConnected
 
     private var player: TogetherPlayer? = null
     private var started = false
     private var tickJob: Job? = null
+    private var receiveJob: Job? = null
 
     // queueVersion, lastSentQueueVersion and lastUpcomingIds are touched from the tick job, the
     // relay's incoming-collect and publishStateSoon coroutines — three threads on the IO pool.
@@ -136,16 +239,58 @@ object Together {
 
     fun isHostOf(code: String): Boolean = _rooms.value[code]?.hostId == memberId
 
+    // Called from the UI thread, where the local playback engine can be sampled directly.
+    internal fun listenerSyncStatus(code: String): TogetherSyncStatus? {
+        if (_active.value != code) return null
+        val room = _rooms.value[code]
+        if (room?.hostId == memberId) return null
+        if (!isConnected.value) return TogetherSyncStatus.CONNECTING
+        return room?.syncStatus(System.currentTimeMillis(), freshnessMs = 3 * STATE_EVERY_MS) {
+            player?.sharedPlaybackForSync()
+        } ?: TogetherSyncStatus.WAITING_FOR_HOST
+    }
+
     val activeRoom: Room? get() = _active.value?.let { _rooms.value[it] }
+
+    fun setHostLocked(locked: Boolean) {
+        _isHostLocked.value = locked
+        Prefs.putBoolean(KEY_HOST_LOCKED, locked)
+        val code = _active.value
+        if (code != null && isHostOf(code)) {
+            scope.launch { publishState(code) }
+        }
+    }
+
+    fun regeneratePersonalLiveCode(): String {
+        val oldCode = personalLiveCode
+        val wasHostingPersonal = _active.value == oldCode && isHostOf(oldCode)
+        val oldName = _rooms.value[oldCode]?.name.orEmpty()
+        val oldTracks = _rooms.value[oldCode]?.playlist.orEmpty()
+        if (_saved.value.any { it.code == oldCode }) {
+            forget(oldCode)
+        } else if (_active.value == oldCode) {
+            stopListening()
+        }
+        val fresh = TogetherWire.newCode()
+        synchronized(this) {
+            Prefs.putString(KEY_LIVE_CODE, fresh)
+        }
+        if (wasHostingPersonal) {
+            startLiveBroadcast(sessionName = oldName, seedTracks = oldTracks)
+        }
+        return fresh
+    }
 
     /** Connects and follows every saved playlist. Called once the player exists. */
     fun start(player: TogetherPlayer) {
         this.player = player
         if (started) return
         started = true
+        receiveJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            relay.incoming.collect { handle(it.code, it.message, it.isSnapshot) }
+        }
         scope.launch {
             _saved.value.forEach { follow(it) }
-            relay.incoming.collect { handle(it.code, it.message) }
         }
         tickJob = scope.launch {
             var lastHello = 0L
@@ -153,7 +298,7 @@ object Together {
                 val now = System.currentTimeMillis()
                 if (now - lastHello >= HELLO_EVERY_MS) {
                     lastHello = now
-                    _active.value?.let { send(it, TogetherMessage.Hello(memberId, now, myName, isListening = true)) }
+                    _active.value?.let { sendHello(it, now, isJoining = false) }
                 }
                 _active.value?.let { code -> if (isHostOf(code)) publishState(code) }
                 delay(STATE_EVERY_MS)
@@ -176,22 +321,31 @@ object Together {
         _saved.value.firstOrNull { it.code == normalized }?.let { return it }
         val saved = Saved(normalized, "", System.currentTimeMillis())
         addSaved(saved)
-        scope.launch { send(normalized, TogetherMessage.SyncRequest(memberId, System.currentTimeMillis())) }
         return saved
     }
 
     fun forget(code: String) {
-        if (_active.value == code) stopListening()
-        _saved.value = _saved.value.filterNot { it.code == code }
-        persistSaved()
-        scope.launch { relay.unfollow(code) }
-        _rooms.value = _rooms.value - code
+        val normalized = TogetherWire.normalizeCode(code)
+        val wasHost = isHostOf(normalized)
+        if (_active.value == normalized) {
+            stopListening()
+        } else if (wasHost) {
+            relay.clearSnapshots(normalized)
+        }
+        synchronized(this) {
+            _saved.value = _saved.value.filterNot { it.code == normalized }
+            persistSaved()
+            relay.unfollow(normalized)
+            _rooms.value = _rooms.value - normalized
+        }
     }
 
     private fun addSaved(saved: Saved) {
-        _saved.value = listOf(saved) + _saved.value.filterNot { it.code == saved.code }
-        persistSaved()
-        scope.launch { follow(saved) }
+        synchronized(this) {
+            _saved.value = listOf(saved) + _saved.value.filterNot { it.code == saved.code }
+            persistSaved()
+            follow(saved)
+        }
     }
 
     private fun follow(saved: Saved) {
@@ -207,25 +361,129 @@ object Together {
      * the playlist starts from [startIndex].
      */
     fun startListening(code: String, startIndex: Int = 0) {
-        _active.value = code
-        val room = _rooms.value[code]
+        val isJoining = switchRoom(code)
         val now = System.currentTimeMillis()
-        scope.launch {
-            send(code, TogetherMessage.Hello(memberId, now, myName, isListening = true))
-            if (room?.hasLiveHost == true && room.hostId != memberId) {
-                send(code, TogetherMessage.SyncRequest(memberId, now))
-            } else {
-                claimHost(code)
-                val tracks = room?.playlist.orEmpty()
-                if (tracks.isNotEmpty()) kotlinx.coroutines.withContext(Dispatchers.Main) { player?.hostPlay(tracks, startIndex.coerceIn(0, tracks.lastIndex)) }
+        relay.follow(code)
+        sendHello(code, now, isJoining)
+        val room = _rooms.value[code]
+        if (room?.hasLiveHost == true && room.hostId != memberId) {
+            send(code, TogetherMessage.SyncRequest(memberId, now))
+        } else {
+            claimHost(code)
+            val tracks = room?.playlist.orEmpty()
+            if (tracks.isNotEmpty()) scope.launch {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    if (_active.value == code && isHostOf(code)) {
+                        player?.hostPlay(tracks, startIndex.coerceIn(0, tracks.lastIndex))
+                    }
+                }
             }
         }
     }
 
+    /**
+     * Broadcasts whatever is currently playing live without restarting or interrupting playback.
+     * Reuses the active hosted room if one is already running, otherwise uses [personalLiveCode].
+     */
+    fun startLiveBroadcast(
+        sessionName: String = "",
+        seedTracks: List<SharedTrack> = emptyList(),
+        lockControls: Boolean? = null,
+    ): String {
+        if (lockControls != null) {
+            _isHostLocked.value = lockControls
+            Prefs.putBoolean(KEY_HOST_LOCKED, lockControls)
+        }
+        val currentActive = _active.value
+        val code = if (currentActive != null && isHostOf(currentActive)) currentActive else personalLiveCode
+        switchRoom(code)
+        val resolvedName = sessionName.trim().ifBlank { "$myName · Live" }
+        val shareableSeeds = seedTracks.filterNot { it.isLocalOnly }
+        val existingSaved = _saved.value.firstOrNull { it.code == code }
+        if (existingSaved == null) {
+            addSaved(Saved(code, resolvedName, System.currentTimeMillis(), shareableSeeds))
+        } else {
+            relay.follow(code)
+        }
+        val now = System.currentTimeMillis()
+        updateRoom(code) { room ->
+            room.copy(
+                name = room.name.ifBlank { resolvedName },
+                playlist = room.playlist.ifEmpty { shareableSeeds },
+                hostId = memberId,
+                hostSeenAt = now,
+                hostClaimedAt = now,
+                hostLocked = _isHostLocked.value,
+            )
+        }
+        sendHello(code, now, isJoining = currentActive != code)
+        claimHost(code)
+        return code
+    }
+
+    /**
+     * Joins an invite link or code and immediately begins listening along to the live host
+     * without prematurely claiming host before the host's [TogetherMessage.State] arrives.
+     */
+    fun joinAndListen(codeOrLink: String, nickname: String? = null): Saved? {
+        val extracted = TogetherLinks.extractCode(codeOrLink, allowRawCode = true) ?: return null
+        val displayName = nickname?.trim()
+        if (displayName != null && displayName.isEmpty()) return null
+        val saved = join(extracted) ?: return null
+        if (displayName != null) myName = displayName
+        val code = saved.code
+        val isJoining = switchRoom(code)
+        val now = System.currentTimeMillis()
+        relay.follow(code)
+        sendHello(code, now, isJoining)
+        send(code, TogetherMessage.SyncRequest(memberId, now))
+        scope.launch {
+            delay(FAST_SYNC_RETRY_MS)
+            if (relay.isFollowing(code) && _rooms.value[code]?.hasLiveHost != true) {
+                send(code, TogetherMessage.SyncRequest(memberId, System.currentTimeMillis()))
+            }
+        }
+        return saved
+    }
+
+    /** Subscribes temporarily to preview who is hosting & what is playing before deciding to join. */
+    fun previewRoom(codeOrLink: String): String? {
+        val code = TogetherLinks.extractCode(codeOrLink, allowRawCode = true) ?: return null
+        updateRoom(code) { it }
+        relay.follow(code)
+        send(code, TogetherMessage.SyncRequest(memberId, System.currentTimeMillis()))
+        scope.launch {
+            delay(FAST_SYNC_RETRY_MS)
+            if (relay.isFollowing(code) && _rooms.value[code]?.hasLiveHost != true) {
+                send(code, TogetherMessage.SyncRequest(memberId, System.currentTimeMillis()))
+            }
+        }
+        return code
+    }
+
+    fun closePreview(code: String) {
+        val normalized = TogetherWire.normalizeCode(code)
+        if (_active.value != normalized && _saved.value.none { it.code == normalized }) {
+            relay.unfollow(normalized)
+        }
+    }
+
+    private fun switchRoom(code: String): Boolean {
+        if (_active.value == code) return false
+        stopListening()
+        _active.value = code
+        return true
+    }
+
     fun stopListening() {
         val code = _active.value ?: return
+        val wasHost = isHostOf(code)
         _active.value = null
-        scope.launch { send(code, TogetherMessage.Bye(memberId, System.currentTimeMillis())) }
+        if (wasHost) {
+            updateRoom(code) { it.copy(hostId = null) }
+            relay.clearSnapshots(code)
+        }
+        send(code, TogetherMessage.Bye(memberId, System.currentTimeMillis()))
     }
 
     fun claimHost(code: String) {
@@ -233,27 +491,50 @@ object Together {
         updateRoom(code) { it.copy(hostId = memberId, hostSeenAt = now, hostClaimedAt = now) }
         send(code, TogetherMessage.ClaimHost(memberId, now))
         publishQueue(code, force = true)
+        publishPlaylist(code)
         publishState(code)
     }
 
     // ─── Asking the host ──────────────────────────────────────────────────────────────────────
 
-    fun playNext(track: SharedTrack) {
-        val code = _active.value ?: return
+    fun playNext(track: SharedTrack, code: String? = _active.value) {
+        if (code == null || _active.value != code || track.isLocalOnly) return
         if (isHostOf(code)) player?.hostPlayNext(track)
         else send(code, TogetherMessage.PlayNext(memberId, System.currentTimeMillis(), track, myName))
     }
 
+    internal fun proposePlaylist(code: String, tracks: List<Track>) {
+        if (_active.value != code) return
+        val shareable = tracks.map(SharedTrack::of).filterNot { it.isLocalOnly }
+        if (shareable.isEmpty()) return
+        if (isHostOf(code)) {
+            player?.hostPlayNext(shareable)
+        } else {
+            val now = System.currentTimeMillis()
+            val name = myName
+            shareable.chunked(PLAY_NEXT_BATCH_SIZE).forEach { batch ->
+                send(code, TogetherMessage.PlayNextBatch(memberId, now, batch, name))
+            }
+        }
+    }
+
     fun suggest(code: String, track: SharedTrack) {
+        if (track.isLocalOnly) return
         if (isHostOf(code) || _rooms.value[code]?.hasLiveHost != true) {
             addToPlaylist(code, track)
         } else {
             send(code, TogetherMessage.Suggest(memberId, System.currentTimeMillis(), track, myName))
-            updateRoom(code) { it.copy(suggestions = it.suggestions + Suggestion(track, myName, memberId)) }
+            addPlaylistSuggestion(code, track, myName, memberId)
         }
     }
 
     fun acceptSuggestion(code: String, suggestion: Suggestion) {
+        if (suggestion.forQueue) {
+            if (_active.value != code || !isHostOf(code) || _rooms.value[code]?.suggestions?.contains(suggestion) != true) return
+            resolveSuggestion(code, suggestion)
+            playNext(suggestion.track, code)
+            return
+        }
         addToPlaylist(code, suggestion.track)
         resolveSuggestion(code, suggestion)
     }
@@ -265,13 +546,29 @@ object Together {
     }
 
     private fun resolveSuggestion(code: String, suggestion: Suggestion) {
-        updateRoom(code) { r -> r.copy(suggestions = r.suggestions.filterNot { it.track.id == suggestion.track.id }) }
-        send(code, TogetherMessage.SuggestionDone(memberId, System.currentTimeMillis(), suggestion.track.id))
+        val message = TogetherMessage.SuggestionDone(memberId, System.currentTimeMillis(), suggestion.track.id, suggestion.forQueue)
+        removeSuggestion(code, message)
+        send(code, message)
     }
 
     private fun addToPlaylist(code: String, track: SharedTrack) {
+        if (track.isLocalOnly) return
         updateRoom(code) { r -> if (r.playlist.any { it.id == track.id }) r else r.copy(playlist = r.playlist + track) }
-        publishQueue(code, force = true)
+        publishPlaylist(code)
+        if (isHostOf(code)) publishQueue(code, force = true)
+        else if (_rooms.value[code]?.hasLiveHost != true) sendSavedPlaylistForLegacyClients(code)
+    }
+
+    private fun publishPlaylist(code: String) {
+        val room = _rooms.value[code] ?: return
+        if (room.playlist.isEmpty()) return
+        val message = TogetherMessage.Playlist(memberId, System.currentTimeMillis(), room.playlist, room.name)
+        relay.sendSnapshot(TogetherWire.playlistSnapshotTopicFor(code), code, message)
+    }
+
+    private fun sendSavedPlaylistForLegacyClients(code: String) {
+        val room = _rooms.value[code] ?: return
+        send(code, TogetherMessage.Queue(memberId, System.currentTimeMillis(), room.queueVersion, emptyList(), room.playlist, room.name))
     }
 
     /** A pause, play, seek, skip from this listener: the host applies it, a member asks the host. */
@@ -279,6 +576,15 @@ object Together {
         val code = _active.value ?: return
         if (isHostOf(code)) publishStateSoon(code)
         else send(code, TogetherMessage.Control(memberId, System.currentTimeMillis(), action, positionMs))
+    }
+
+    @Synchronized
+    internal fun sendReaction(code: String, reaction: TogetherReaction) {
+        if (_active.value != code || !isConnected.value) return
+        if (!reactionLimiter.tryAcquire(System.nanoTime())) return
+        val senderName = reactionNickname(myName)
+        _reactions.tryEmit(TogetherReactionEvent(code, reaction, senderName))
+        send(code, TogetherMessage.Reaction(memberId, System.currentTimeMillis(), reaction.wireId, senderName))
     }
 
     /** Whether this listener may switch automix: only the host, while listening along. */
@@ -291,8 +597,10 @@ object Together {
         val code = _active.value ?: return
         if (!isHostOf(code)) return
         scope.launch {
-            publishQueue(code, force = false)
-            publishStateSoon(code)
+            if (_active.value == code && isHostOf(code)) {
+                publishQueue(code, force = false)
+                publishStateSoon(code)
+            }
         }
     }
 
@@ -304,7 +612,7 @@ object Together {
     private fun publishStateSoon(code: String) {
         scope.launch {
             delay(SETTLE_BEFORE_STATE_MS)
-            publishState(code)
+            if (_active.value == code && isHostOf(code)) publishState(code)
         }
     }
 
@@ -312,14 +620,50 @@ object Together {
         val p = player ?: return
         val now = System.currentTimeMillis()
         val current = p.sharedCurrent()
+        val pos = p.sharedPositionMs()
+        val playing = p.sharedIsPlaying()
+        val am = p.sharedAutomix()
         val version = synchronized(queueStateLock) { queueVersion }
-        updateRoom(code) { it.copy(hostId = memberId, hostSeenAt = now, nowPlaying = current, isPlaying = p.sharedIsPlaying(), automix = p.sharedAutomix()) }
-        send(code, TogetherMessage.State(memberId, now, current, p.sharedPositionMs(), p.sharedIsPlaying(), p.sharedAutomix(), version))
+        val locked = _isHostLocked.value
+        val name = myName
+        val avatar = myAvatarUrl
+        val activeListeners = listOf(SharedListener(memberId, name, avatar)) +
+            _rooms.value[code]?.listeners.orEmpty()
+                .filterNot { it.id == memberId }
+                .map { SharedListener(it.id, it.name, it.avatarUrl) }
+        updateRoom(code) {
+            it.copy(
+                hostId = memberId,
+                hostSeenAt = now,
+                nowPlaying = current,
+                isPlaying = playing,
+                automix = am,
+                hostLocked = locked,
+                positionMs = pos,
+                stateReceivedAt = now,
+                lastStateSentAt = now,
+            )
+        }
+        val stateMessage = TogetherMessage.State(
+            from = memberId,
+            sentAt = now,
+            track = current,
+            positionMs = pos,
+            isPlaying = playing,
+            automix = am,
+            queueVersion = version,
+            hostLocked = locked,
+            hostName = name,
+            hostAvatarUrl = avatar,
+            listeners = activeListeners,
+        )
+        send(code, stateMessage)
+        relay.sendSnapshot(TogetherWire.stateSnapshotTopicFor(code), code, stateMessage)
     }
 
     private fun publishQueue(code: String, force: Boolean) {
         val p = player ?: return
-        val upcoming = p.sharedUpcoming().take(MAX_SHARED_UPCOMING)
+        val upcoming = p.sharedUpcoming().filterNot { it.isLocalOnly }.take(MAX_SHARED_UPCOMING)
         val ids = upcoming.map { it.id }
         val version = synchronized(queueStateLock) {
             if (!force && ids == lastUpcomingIds && lastSentQueueVersion == queueVersion) return
@@ -330,17 +674,33 @@ object Together {
         }
         val room = _rooms.value[code] ?: Room(code, "")
         updateRoom(code) { it.copy(upcoming = upcoming, queueVersion = version) }
-        send(code, TogetherMessage.Queue(memberId, System.currentTimeMillis(), version, upcoming, room.playlist, room.name))
+        val queueMessage = TogetherMessage.Queue(memberId, System.currentTimeMillis(), version, upcoming, room.playlist, room.name)
+        send(code, queueMessage)
+        relay.sendSnapshot(TogetherWire.queueSnapshotTopicFor(code), code, queueMessage)
     }
 
     // ─── Incoming ─────────────────────────────────────────────────────────────────────────────
 
-    internal suspend fun handle(code: String, message: TogetherMessage) {
+    internal suspend fun handle(code: String, message: TogetherMessage, isSnapshot: Boolean = false) {
         if (message.from == memberId) return
         val now = System.currentTimeMillis()
+        if (isSnapshot && message is TogetherMessage.State && kotlin.math.abs(now - message.sentAt) > STALE_SNAPSHOT_MS) {
+            return
+        }
         when (message) {
-            is TogetherMessage.Hello -> updateRoom(code) { r ->
-                r.copy(members = r.members + (message.from to Member(message.from, message.name, message.isListening, now)))
+            is TogetherMessage.Hello -> {
+                val member = Member(message.from, message.name, message.isListening, now, sanitizeAvatarUrl(message.avatarUrl))
+                var joined = false
+                updateRoom(code) { room ->
+                    val previous = room.members[message.from]
+                    // Older clients send the same Hello for joins and heartbeats. Let the host infer arrivals.
+                    val joinedOnLegacyClient = room.hostId == memberId &&
+                        (previous?.isListening != true || now - previous.lastSeen >= PRESENCE_TIMEOUT_MS)
+                    joined = !isSnapshot && _active.value == code && message.isListening &&
+                        (message.isJoining ?: joinedOnLegacyClient)
+                    room.copy(members = room.members + (member.id to member))
+                }
+                if (joined && message.name.isNotBlank()) _listenerJoined.tryEmit(message.name)
             }
             is TogetherMessage.Bye -> updateRoom(code) { r ->
                 val leaving = r.members[message.from]
@@ -349,20 +709,81 @@ object Together {
                     hostId = if (r.hostId == message.from) null else r.hostId,
                 )
             }
-            is TogetherMessage.ClaimHost -> updateRoom(code) { r ->
-                // The latest claim wins; two at the same millisecond go to the larger id. Everyone applies the same
-                // rule to the same claims, so everyone agrees on the host.
-                val newer = message.sentAt > r.hostClaimedAt ||
-                    (message.sentAt == r.hostClaimedAt && message.from > (r.hostId ?: ""))
-                if (newer) r.copy(hostId = message.from, hostSeenAt = now, hostClaimedAt = message.sentAt) else r
+            is TogetherMessage.ClaimHost -> {
+                if (_active.value == code && isHostOf(code) && _isHostLocked.value) {
+                    // Reject takeover attempts while hosting in listen-only mode and re-assert host authority.
+                    claimHost(code)
+                } else {
+                    updateRoom(code) { r ->
+                        // The latest claim wins; two at the same millisecond go to the larger id. Everyone applies the same
+                        // rule to the same claims, so everyone agrees on the host.
+                        val newer = message.sentAt > r.hostClaimedAt ||
+                            (message.sentAt == r.hostClaimedAt && message.from > (r.hostId ?: ""))
+                        if (newer) r.copy(hostId = message.from, hostSeenAt = now, hostClaimedAt = message.sentAt) else r
+                    }
+                }
             }
             is TogetherMessage.State -> {
-                updateRoom(code) { it.copy(hostId = message.from, hostSeenAt = now, nowPlaying = message.track, isPlaying = message.isPlaying, automix = message.automix) }
+                if (isSnapshot) {
+                    val existingRoom = _rooms.value[code]
+                    if (existingRoom != null && existingRoom.hostId == message.from && message.sentAt <= existingRoom.lastStateSentAt) {
+                        return
+                    }
+                }
+                val followsRoom = _active.value == code
+                val drift = if (followsRoom && message.track != null && message.isPlaying) {
+                    flightTime(message.from, now - message.sentAt)
+                } else 0L
+                updateRoom(code) { r ->
+                    val merged = r.members.toMutableMap()
+                    val existingHost = merged[message.from]
+                    val cleanHostAvatar = sanitizeAvatarUrl(message.hostAvatarUrl)
+                    if (!message.hostName.isNullOrBlank()) {
+                        merged[message.from] = Member(
+                            id = message.from,
+                            name = message.hostName,
+                            isListening = existingHost?.isListening ?: true,
+                            lastSeen = now,
+                            avatarUrl = cleanHostAvatar ?: existingHost?.avatarUrl,
+                        )
+                    } else if (cleanHostAvatar != null && existingHost != null) {
+                        merged[message.from] = existingHost.copy(lastSeen = now, avatarUrl = cleanHostAvatar)
+                    }
+                    message.listeners?.forEach { shared ->
+                        if (shared.id.isNotBlank() && shared.id != memberId) {
+                            val existingMember = merged[shared.id]
+                            val cleanAvatar = sanitizeAvatarUrl(shared.avatarUrl) ?: existingMember?.avatarUrl
+                            val resolvedName = shared.name.ifBlank { existingMember?.name.orEmpty() }
+                            if (resolvedName.isNotBlank()) {
+                                merged[shared.id] = Member(
+                                    id = shared.id,
+                                    name = resolvedName,
+                                    isListening = true,
+                                    lastSeen = now,
+                                    avatarUrl = cleanAvatar,
+                                )
+                            }
+                        }
+                    }
+                    r.copy(
+                        members = merged,
+                        hostId = message.from,
+                        hostSeenAt = now,
+                        nowPlaying = message.track,
+                        isPlaying = message.isPlaying,
+                        automix = message.automix,
+                        hostLocked = message.hostLocked,
+                        positionMs = message.positionMs,
+                        stateReceivedAt = now,
+                        lastStateSentAt = maxOf(r.lastStateSentAt, message.sentAt),
+                        syncStateHostId = message.from.takeIf { followsRoom && !isSnapshot },
+                        syncTravelMs = drift,
+                    )
+                }
                 if (_active.value == code && !isHostOf(code)) {
                     val room = _rooms.value[code]
                     if (room != null && room.queueVersion != message.queueVersion) send(code, TogetherMessage.SyncRequest(memberId, now))
                     val track = message.track ?: return
-                    val drift = if (message.isPlaying) flightTime(message.from, now - message.sentAt) else 0L
                     // Never past the end of the song, whatever the host's report says.
                     val target = (message.positionMs + drift).coerceAtLeast(0L).let { p -> track.durationMs?.takeIf { it > 0 }?.let { p.coerceAtMost(it) } ?: p }
                     kotlinx.coroutines.withContext(Dispatchers.Main) {
@@ -372,31 +793,74 @@ object Together {
             }
             is TogetherMessage.Queue -> updateRoom(code) { r ->
                 r.copy(
-                    upcoming = message.upcoming,
-                    playlist = if (message.playlist.isNotEmpty() || r.playlist.isEmpty()) message.playlist else r.playlist,
+                    upcoming = if (!r.hasLiveHost || r.hostId == message.from) {
+                        message.upcoming.filterNot { it.isLocalOnly }
+                    } else r.upcoming,
+                    playlist = mergePlaylist(r.playlist, message.playlist),
                     name = message.name.ifBlank { r.name },
-                    queueVersion = message.version,
+                    queueVersion = if (!r.hasLiveHost || r.hostId == message.from) message.version else r.queueVersion,
                 )
-            }.also { renameSaved(code, message.name) }
+            }
+            is TogetherMessage.Playlist -> updateRoom(code) { r ->
+                r.copy(playlist = mergePlaylist(r.playlist, message.tracks), name = message.name.ifBlank { r.name })
+            }
             is TogetherMessage.SyncRequest -> {
                 val room = _rooms.value[code]
                 if (isHostOf(code)) {
                     publishQueue(code, force = true)
                     publishState(code)
-                } else if (room != null && room.hostId == null && room.playlist.isNotEmpty() && _saved.value.any { it.code == code }) {
+                } else if (room != null && !room.hasLiveHost && room.playlist.isNotEmpty() && _saved.value.any { it.code == code }) {
                     // Nobody hosts: whoever has the playlist shares it, so a newcomer sees the tracks at once.
-                    send(code, TogetherMessage.Queue(memberId, now, room.queueVersion, emptyList(), room.playlist, room.name))
+                    sendSavedPlaylistForLegacyClients(code)
                 }
             }
-            is TogetherMessage.PlayNext -> if (isHostOf(code)) kotlinx.coroutines.withContext(Dispatchers.Main) { player?.hostPlayNext(message.track) }
-            is TogetherMessage.Suggest -> updateRoom(code) { r ->
-                if (r.suggestions.any { it.track.id == message.track.id }) r
-                else r.copy(suggestions = r.suggestions + Suggestion(message.track, message.byName, message.from))
+            is TogetherMessage.PlayNext -> handlePlayNext(code, listOf(message.track), message.byName, message.from)
+            is TogetherMessage.PlayNextBatch -> if (!isSnapshot) {
+                handlePlayNext(code, message.tracks.take(PLAY_NEXT_BATCH_SIZE), message.byName, message.from)
             }
-            is TogetherMessage.SuggestionDone -> updateRoom(code) { r -> r.copy(suggestions = r.suggestions.filterNot { it.track.id == message.trackId }) }
-            is TogetherMessage.Control -> if (isHostOf(code)) kotlinx.coroutines.withContext(Dispatchers.Main) {
+            is TogetherMessage.Suggest -> if (!message.track.isLocalOnly) {
+                addPlaylistSuggestion(code, message.track, message.byName, message.from)
+            }
+            is TogetherMessage.SuggestionDone -> removeSuggestion(code, message)
+            is TogetherMessage.Reaction -> {
+                if (isSnapshot || _active.value != code) return
+                val reaction = TogetherReaction.entries.firstOrNull { it.wireId == message.reactionId } ?: return
+                val senderName = reactionNickname(message.byName)
+                    ?: reactionNickname(_rooms.value[code]?.members?.get(message.from)?.name)
+                _reactions.tryEmit(TogetherReactionEvent(code, reaction, senderName))
+            }
+            is TogetherMessage.Control -> if (isHostOf(code) && !_isHostLocked.value) kotlinx.coroutines.withContext(Dispatchers.Main) {
                 player?.hostControl(message.action, message.positionMs)
             }
+        }
+    }
+
+    private fun addPlaylistSuggestion(code: String, track: SharedTrack, byName: String, from: String) {
+        updateRoom(code) { room ->
+            if (room.suggestions.any { it.track.id == track.id && !it.forQueue }) room
+            else room.copy(suggestions = room.suggestions + Suggestion(track, byName, from))
+        }
+    }
+
+    private fun removeSuggestion(code: String, message: TogetherMessage.SuggestionDone) {
+        updateRoom(code) { room ->
+            room.copy(suggestions = room.suggestions.filterNot {
+                it.track.id == message.trackId && (message.forQueue == null || message.forQueue == it.forQueue)
+            })
+        }
+    }
+
+    private suspend fun handlePlayNext(code: String, tracks: List<SharedTrack>, byName: String, from: String) {
+        if (!isHostOf(code)) return
+        val shareable = tracks.filterNot { it.isLocalOnly }
+        if (shareable.isEmpty()) return
+        if (_isHostLocked.value) {
+            updateRoom(code) { room ->
+                val suggestions = room.suggestions + shareable.map { Suggestion(it, byName, from, forQueue = true) }
+                room.copy(suggestions = suggestions.distinctBy { it.track.id to it.forQueue })
+            }
+        } else {
+            kotlinx.coroutines.withContext(Dispatchers.Main) { player?.hostPlayNext(shareable) }
         }
     }
 
@@ -418,15 +882,14 @@ object Together {
         return (arrivedMinusSent - floor + TYPICAL_TRIP_MS).coerceIn(0L, MAX_FLIGHT_MS)
     }
 
-    private fun renameSaved(code: String, name: String) {
-        if (name.isBlank()) return
-        val list = _saved.value
-        if (list.none { it.code == code && it.name != name }) return
-        _saved.value = list.map { if (it.code == code) it.copy(name = name) else it }
-        persistSaved()
-    }
+    private fun mergePlaylist(existing: List<SharedTrack>, incoming: List<SharedTrack>): List<SharedTrack> =
+        (existing + incoming.filterNot { it.isLocalOnly }).distinctBy { it.id }
 
     private fun send(code: String, message: TogetherMessage) = relay.send(code, message)
+
+    private fun sendHello(code: String, now: Long, isJoining: Boolean) {
+        send(code, TogetherMessage.Hello(memberId, now, myName, isListening = true, avatarUrl = myAvatarUrl, isJoining = isJoining))
+    }
 
     private fun updateRoom(code: String, change: (Room) -> Room) {
         synchronized(this) {
@@ -434,8 +897,10 @@ object Together {
             val current = _rooms.value[code] ?: Room(code, saved?.name.orEmpty(), playlist = saved?.tracks.orEmpty())
             val updated = change(current)
             _rooms.value = _rooms.value + (code to updated)
-            if (saved != null && updated.playlist != saved.tracks) {
-                _saved.value = _saved.value.map { if (it.code == code) it.copy(tracks = updated.playlist) else it }
+            if (saved != null && (updated.playlist != saved.tracks || updated.name != saved.name)) {
+                _saved.value = _saved.value.map {
+                    if (it.code == code) it.copy(name = updated.name, tracks = updated.playlist) else it
+                }
                 persistSaved()
             }
         }
@@ -448,16 +913,24 @@ object Together {
     }.getOrNull().orEmpty()
 
     @androidx.annotation.VisibleForTesting
-    internal fun resetForTesting() {
+    internal fun resetForTesting(activeCode: String? = null) {
         _rooms.value = emptyMap()
         _saved.value = emptyList()
         _active.value = null
+        _isHostLocked.value = false
+        soundCloudAvatarUrl = null
+        discordAvatarUrl = null
         player = null
         started = false
         tickJob?.cancel()
         tickJob = null
+        receiveJob?.cancel()
+        receiveJob = null
         quickestTrip.clear()
         Prefs.remove(KEY_SAVED)
+        Prefs.remove(KEY_LIVE_CODE)
+        Prefs.remove(KEY_HOST_LOCKED)
+        _active.value = activeCode
     }
 
     /**
@@ -471,6 +944,8 @@ object Together {
         started = false
         tickJob?.cancel()
         tickJob = null
+        receiveJob?.cancel()
+        receiveJob = null
         scope.launch { relay.close() }
         player = null
     }

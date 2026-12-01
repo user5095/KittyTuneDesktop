@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -107,25 +106,14 @@ fun RecapCarouselSection(
     val next = viewModel.upcoming.firstOrNull()
 
     Column(modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.weight(1f)) {
-                Text(str("recaps_section"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text(
-                    str("recaps_subtitle"),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            FilledTonalButton(
-                onClick = onSeeAll,
-                shapes = ButtonDefaults.shapes(),
-                contentPadding = ButtonDefaults.SmallContentPadding,
-            ) {
-                Text(str("recaps_see_all"))
-                Spacer(Modifier.width(4.dp))
-                Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
-            }
-        }
+        com.alananasss.kittytune.ui.common.InlineSectionHeader(
+            title = str("recaps_section"),
+            subtitle = str("recaps_subtitle"),
+            titleStyle = MaterialTheme.typography.titleLarge,
+            actionTooltip = str("recaps_see_all"),
+            arrowSize = 24.dp,
+            onAction = onSeeAll,
+        )
         Spacer(Modifier.height(12.dp))
 
         if (summaries.isEmpty()) {
@@ -201,12 +189,12 @@ private fun RecapCardContent(summary: RecapSummary, palette: RecapPalette, compa
     val period = summary.period
     Box(Modifier.fillMaxSize()) {
         SpinningShape(
-            polygon = period.polygon(),
-            color = palette.accent.copy(alpha = 0.22f),
+            polygon = period.artworkPolygon(),
+            color = palette.onContainer.copy(alpha = 0.18f),
             modifier = Modifier
-                .size(if (compact) 120.dp else 170.dp)
                 .align(Alignment.TopEnd)
-                .offset(x = 40.dp, y = (-36).dp),
+                .padding(top = 12.dp, end = 12.dp)
+                .size(if (compact) 88.dp else 124.dp),
         )
         Column(Modifier.fillMaxSize().padding(18.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -340,17 +328,19 @@ fun RecapsScreen(onBackClick: () -> Unit, onOpenRecap: (String) -> Unit) {
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 24.dp, top = 16.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            FilledTonalIconButton(
-                onClick = onBackClick,
-                shapes = IconButtonDefaults.shapes(),
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                ),
-            ) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = str("btn_close"))
+            if (!com.alananasss.kittytune.ui.common.LocalMainNavigationVisible.current) {
+                FilledTonalIconButton(
+                    onClick = onBackClick,
+                    shapes = IconButtonDefaults.shapes(),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = str("btn_close"))
+                }
+                Spacer(Modifier.width(16.dp))
             }
-            Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(str("recaps_title"), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
                 Text(

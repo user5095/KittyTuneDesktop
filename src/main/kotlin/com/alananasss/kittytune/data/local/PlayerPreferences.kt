@@ -5,12 +5,15 @@ import com.alananasss.kittytune.core.Prefs
 import com.alananasss.kittytune.domain.Track
 import com.alananasss.kittytune.data.audio.SavedEqProfile
 import com.alananasss.kittytune.ui.player.AudioEffectsState
+import com.alananasss.kittytune.ui.player.AudioFxPreset
+import com.alananasss.kittytune.ui.player.AudioFxPresetActivation
 import com.alananasss.kittytune.ui.player.EqualizerState
 import com.alananasss.kittytune.ui.player.PlaybackContext
 import com.alananasss.kittytune.ui.player.RepeatMode
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import java.io.File
 import java.io.FileReader
@@ -95,16 +98,17 @@ data class FloatingBarLook(
     }
 }
 
-enum class AppLanguage(val code: String) {
-    SYSTEM("system"),
-    FRENCH("fr"),
-    ENGLISH("en"),
-    GERMAN("de"),
-    HUNGARIAN("hu"),
-    RUSSIAN("ru"),
-    VIETNAMESE("vi"),
-    ITALIAN("it"),
-    TURKISH("tr")
+enum class AppLanguage(val code: String, val labelKey: String) {
+    SYSTEM("system", "theme_system"),
+    FRENCH("fr", "lang_french"),
+    ENGLISH("en", "lang_english"),
+    GERMAN("de", "lang_german"),
+    HUNGARIAN("hu", "lang_hungarian"),
+    RUSSIAN("ru", "lang_russian"),
+    VIETNAMESE("vi", "lang_vietnamese"),
+    ITALIAN("it", "lang_italian"),
+    TURKISH("tr", "lang_turkish"),
+    BRAZILIAN_PORTUGUESE("pt-BR", "lang_brazilian_portuguese")
 }
 
 /**
@@ -219,6 +223,13 @@ private val isWindowsHost: Boolean = System.getProperty("os.name", "").startsWit
 /** Line-by-line lyrics: how the current line fills in as it is sung (same values as Android). */
 enum class LyricsLineAnimation { FADE, SWEEP }
 
+/** Which lyrics presentation surface is being configured. */
+enum class LyricsSurfaceMode(val keyPrefix: String) {
+    CENTRAL("lyrics_"),
+    FULLSCREEN("lyrics_fullscreen_"),
+    SIDEBAR("lyrics_sidebar_"),
+}
+
 /** What long instrumental gaps in the lyrics show (same values as Android). */
 enum class InstrumentalIndicatorStyle {
     DOTS,
@@ -260,11 +271,14 @@ class PlayerPreferences {
         const val KEY_KARAOKE_GPU_ACCELERATION = "karaoke_gpu_acceleration_enabled"
         const val KEY_KARAOKE_SELECTED_GPU = "karaoke_selected_gpu_id"
         const val KEY_KARAOKE_AUTO_SEPARATE = "karaoke_auto_separate_enabled"
-        private const val KEY_PINNED_AUDIO_FX = "pinned_audio_fx_list_v1"
+        private const val KEY_LEGACY_PINNED_AUDIO_FX = "pinned_audio_fx_list_v1"
+        private const val KEY_PINNED_AUDIO_FX = "pinned_audio_fx_list_v2"
         private const val KEY_SOUNDCLOUD_HISTORY_SYNC = "soundcloud_history_sync_enabled"
         private const val KEY_TRACK_JSON = "last_track_json"
         private const val KEY_POSITION = "last_position"
         private const val KEY_EFFECTS = "audio_effects"
+        private const val KEY_AUDIO_FX_PRESETS = "audio_fx_presets"
+        private const val KEY_AUDIO_FX_PRESET_ACTIVATION = "audio_fx_preset_activation"
         private const val KEY_EQUALIZER_STATE = "equalizer_state_v2"
         private const val KEY_EQ_AUTO_APPLY = "auto_eq_auto_apply"
         private const val KEY_SAVED_EQ_PROFILES = "saved_eq_profiles_v1"
@@ -277,6 +291,7 @@ class PlayerPreferences {
         private const val KEY_AUDIO_QUALITY = "audio_quality_pref"
         private const val KEY_PERSISTENT_QUEUE = "persistent_queue_enabled"
         private const val KEY_QUEUE_PRESERVE_UPCOMING_ON_JUMP = "queue_preserve_upcoming_on_jump"
+        private const val KEY_KEEP_PLAYED_TRACKS_VISIBLE = "keep_played_tracks_visible"
         private const val KEY_QUEUE_AUTO_ARCHIVE = "queue_auto_archive"
         private const val KEY_MIX_DISLIKED_TRACK_IDS = "mix_disliked_track_ids"
         private const val KEY_MIX_PRIORITIZE_TRUSTED = "mix_prioritize_trusted"
@@ -295,6 +310,8 @@ class PlayerPreferences {
         private const val KEY_MINI_PLAYER_CONTROLS_ON_HOVER = "mini_player_controls_on_hover"
         private const val KEY_MINI_PLAYER_HOVER_EFFECT = "mini_player_hover_effect"
         private const val KEY_MINI_PLAYER_HOVER_ILLUMINATION = "mini_player_hover_illumination"
+        private const val KEY_MINI_PLAYER_COVER_AS_BACKGROUND = "mini_player_cover_as_background"
+        private const val KEY_MINI_PLAYER_PROGRESS_FILL = "mini_player_progress_fill"
         private const val KEY_MINI_PLAYER_SHOW_PROGRESS = "mini_player_show_progress"
         private const val KEY_MINI_PLAYER_CONTENT_MODE = "mini_player_content_mode"
         const val DEFAULT_MINI_PLAYER_CONTENT_MODE = "AUTO"
@@ -354,6 +371,21 @@ class PlayerPreferences {
         /** Shows / hides the Kitty pet's floating window. */
         const val PLAYER_BAR_BUTTON_PET = "pet"
         private const val KEY_PLAYER_BAR_PET_MIGRATED = "player_bar_pet_migrated"
+        const val PLAYER_BAR_BUTTON_TOGETHER = "together"
+        private const val KEY_PLAYER_BAR_TOGETHER_MIGRATED = "player_bar_together_migrated"
+        const val PLAYER_BAR_BUTTON_TOGETHER_REACTIONS = "together_reactions"
+        private const val KEY_PLAYER_BAR_TOGETHER_REACTIONS_MIGRATED = "player_bar_together_reactions_migrated"
+        private const val KEY_DISCORD_LISTEN_ALONG = "discord_listen_along_enabled"
+        private const val KEY_DISCORD_AUTO_LIVE = "discord_auto_live_enabled"
+        private const val KEY_DISCORD_SHOW_SONG = "discord_show_song"
+        private const val KEY_DISCORD_SHOW_BROWSING = "discord_show_browsing"
+        private const val KEY_DISCORD_HIDE_PAUSED = "discord_hide_paused"
+        private const val KEY_DISCORD_SHOW_TIMESTAMPS = "discord_show_timestamps"
+        private const val KEY_DISCORD_SHOW_COVER = "discord_show_cover"
+        private const val KEY_DISCORD_SHOW_LINKS = "discord_show_links"
+        private const val KEY_DISCORD_TITLE_PARSING = "discord_title_parsing"
+        private const val KEY_DISCORD_SHOW_EFFECTS = "discord_show_effects"
+        private const val KEY_DISCORD_SHOW_SEARCH_QUERY = "discord_show_search_query"
 
         val PLAYER_BAR_BUTTONS_DEFAULT =
             setOf(
@@ -361,6 +393,8 @@ class PlayerPreferences {
                 PLAYER_BAR_BUTTON_PANEL,
                 PLAYER_BAR_BUTTON_QUEUE,
                 PLAYER_BAR_BUTTON_DEVICES,
+                PLAYER_BAR_BUTTON_TOGETHER,
+                PLAYER_BAR_BUTTON_TOGETHER_REACTIONS,
                 PLAYER_BAR_BUTTON_LYRICS,
                 PLAYER_BAR_BUTTON_MINIPLAYER,
                 PLAYER_BAR_BUTTON_SHUFFLE,
@@ -408,11 +442,12 @@ class PlayerPreferences {
 
         const val LIBRARY_TILE_LIKES = "likes"
         const val LIBRARY_TILE_DOWNLOADS = "downloads"
+        const val LIBRARY_TILE_TOGETHER = "together"
         const val LIBRARY_TILE_LOCAL = "local"
 
         /** In the order they appear in the library, which is the order the settings list them in. */
         val LIBRARY_TILES =
-            listOf(LIBRARY_TILE_LIKES, LIBRARY_TILE_DOWNLOADS, LIBRARY_TILE_LOCAL)
+            listOf(LIBRARY_TILE_LIKES, LIBRARY_TILE_DOWNLOADS, LIBRARY_TILE_TOGETHER, LIBRARY_TILE_LOCAL)
 
         private const val KEY_SIDEBAR_NAV_HIDDEN = "sidebar_nav_hidden"
 
@@ -458,6 +493,7 @@ class PlayerPreferences {
 
         private const val KEY_LYRICS_PREFER_LOCAL = "lyrics_prefer_local"
         private const val KEY_LYRICS_ALIGNMENT = "lyrics_alignment"
+        private const val KEY_LYRICS_CENTRAL_POSITION = "lyrics_central_position"
         private const val KEY_LYRICS_FULLSCREEN_ALIGNMENT = "lyrics_fullscreen_alignment"
         private const val KEY_LYRICS_SIDEBAR_ALIGNMENT = "lyrics_sidebar_alignment"
         private const val KEY_LYRICS_DISPLAY_STYLE = "lyrics_display_style"
@@ -522,6 +558,8 @@ class PlayerPreferences {
         private const val KEY_PROTECTED_ANNOUNCED_VERSION = "protected_announced_version"
         private const val KEY_PROTECTED_HINT_VERSION = "protected_hint_version"
         private const val KEY_DRM_ONBOARDING_DONE = "drm_onboarding_done"
+        private const val KEY_NATIVE_CDM_INSTALLED = "native_cdm_installed"
+        private const val KEY_NATIVE_CDM_REPAIR_AT = "native_cdm_repair_attempt_at"
         private const val KEY_WSL_SETUP_PENDING = "wsl_setup_pending_reboot"
         private const val KEY_WSL_SETUP_VERSION = "wsl_setup_version"
         private const val KEY_WSL_FEATURES_BY_APP = "wsl_features_enabled_by_kittytune"
@@ -529,13 +567,11 @@ class PlayerPreferences {
         private const val KEY_SHOW_LYRICS_BUTTON = "show_lyrics_button_enabled"
         private const val KEY_ONE_LINE_LYRICS = "one_line_lyrics_enabled"
         private const val KEY_WAVE_MODE = "wave_mode"
-        private const val KEY_DISCORD_TOKEN = "discord_token"
         private const val KEY_DISCORD_ENABLED = "discord_rpc_enabled"
         private const val KEY_PRECISE_LYRICS_SEARCH = "precise_lyrics_search_enabled"
         private const val KEY_EARRAPE_WARNING = "has_seen_earrape_warning"
         private const val KEY_AUDIO_DEVICE = "audio_output_device"
 
-        private const val KEY_DISCORD_ASSET_LOGO = "discord_asset_logo"
         private const val KEY_DISCORD_STATUS_DISPLAY = "discord_status_display"
         private const val KEY_CUSTOM_FONT_ENABLED = "custom_font_enabled"
         private const val KEY_UI_SCALE = "ui_scale_preference"
@@ -589,6 +625,7 @@ class PlayerPreferences {
         private const val KEY_BOTTOM_MENU_FAB = "bottom_menu_fab"
         private const val KEY_BOTTOM_MENU_BLUR = "bottom_menu_blur_enabled"
         private const val KEY_STOP_ON_TASK_CLEAR = "stop_on_task_clear"
+        private const val KEY_BACKGROUND_PLAYBACK_SHORTCUTS = "background_playback_shortcuts"
         private const val KEY_HAS_COMPLETED_SETUP = "has_completed_setup"
 
         private const val KEY_PROXY_ENABLED = "proxy_enabled"
@@ -799,14 +836,60 @@ class PlayerPreferences {
     }
     fun setDiscordStatusDisplay(display: DiscordStatusDisplay) = Prefs.putString(KEY_DISCORD_STATUS_DISPLAY, display.name)
 
-    fun getDiscordToken(): String? = Prefs.getString(KEY_DISCORD_TOKEN, null)
-    fun setDiscordToken(token: String?) = Prefs.putString(KEY_DISCORD_TOKEN, token)
-
-    fun getDiscordRpcEnabled(): Boolean = Prefs.getBoolean(KEY_DISCORD_ENABLED, false)
+    fun getDiscordRpcEnabled(): Boolean = Prefs.getBoolean(KEY_DISCORD_ENABLED, true)
     fun setDiscordRpcEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_ENABLED, enabled)
+    internal fun discordRpcEnabledFlow(): Flow<Boolean> = Prefs.booleanFlow(KEY_DISCORD_ENABLED, true)
 
-    fun getDiscordAssetLogo(): String? = Prefs.getString(KEY_DISCORD_ASSET_LOGO, null)
-    fun setDiscordAssetLogo(assetId: String?) = Prefs.putString(KEY_DISCORD_ASSET_LOGO, assetId)
+    internal fun discordSettingsFlow() = Prefs.flow.map { settings ->
+        listOf(
+            KEY_DISCORD_ENABLED,
+            KEY_DISCORD_STATUS_DISPLAY,
+            KEY_DISCORD_LISTEN_ALONG,
+            KEY_DISCORD_AUTO_LIVE,
+            KEY_DISCORD_SHOW_SONG,
+            KEY_DISCORD_SHOW_BROWSING,
+            KEY_DISCORD_HIDE_PAUSED,
+            KEY_DISCORD_SHOW_TIMESTAMPS,
+            KEY_DISCORD_SHOW_COVER,
+            KEY_DISCORD_SHOW_LINKS,
+            KEY_DISCORD_TITLE_PARSING,
+            KEY_DISCORD_SHOW_EFFECTS,
+            KEY_DISCORD_SHOW_SEARCH_QUERY,
+        ).map(settings::get)
+    }.distinctUntilChanged()
+
+    fun getDiscordListenAlongEnabled(): Boolean = Prefs.getBoolean(KEY_DISCORD_LISTEN_ALONG, true)
+    fun setDiscordListenAlongEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_LISTEN_ALONG, enabled)
+
+    fun getDiscordAutoLiveEnabled(): Boolean = Prefs.getBoolean(KEY_DISCORD_AUTO_LIVE, false)
+    fun setDiscordAutoLiveEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_AUTO_LIVE, enabled)
+
+    fun getDiscordShowSong(): Boolean = Prefs.getBoolean(KEY_DISCORD_SHOW_SONG, true)
+    fun setDiscordShowSong(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_SHOW_SONG, enabled)
+
+    fun getDiscordShowBrowsing(): Boolean = Prefs.getBoolean(KEY_DISCORD_SHOW_BROWSING, true)
+    fun setDiscordShowBrowsing(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_SHOW_BROWSING, enabled)
+
+    fun getDiscordHidePaused(): Boolean = Prefs.getBoolean(KEY_DISCORD_HIDE_PAUSED, false)
+    fun setDiscordHidePaused(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_HIDE_PAUSED, enabled)
+
+    fun getDiscordShowTimestamps(): Boolean = Prefs.getBoolean(KEY_DISCORD_SHOW_TIMESTAMPS, true)
+    fun setDiscordShowTimestamps(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_SHOW_TIMESTAMPS, enabled)
+
+    fun getDiscordShowCover(): Boolean = Prefs.getBoolean(KEY_DISCORD_SHOW_COVER, true)
+    fun setDiscordShowCover(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_SHOW_COVER, enabled)
+
+    fun getDiscordShowLinks(): Boolean = Prefs.getBoolean(KEY_DISCORD_SHOW_LINKS, true)
+    fun setDiscordShowLinks(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_SHOW_LINKS, enabled)
+
+    fun getDiscordTitleParsing(): Boolean = Prefs.getBoolean(KEY_DISCORD_TITLE_PARSING, true)
+    fun setDiscordTitleParsing(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_TITLE_PARSING, enabled)
+
+    fun getDiscordShowEffects(): Boolean = Prefs.getBoolean(KEY_DISCORD_SHOW_EFFECTS, true)
+    fun setDiscordShowEffects(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_SHOW_EFFECTS, enabled)
+
+    fun getDiscordShowSearchQuery(): Boolean = Prefs.getBoolean(KEY_DISCORD_SHOW_SEARCH_QUERY, true)
+    fun setDiscordShowSearchQuery(enabled: Boolean) = Prefs.putBoolean(KEY_DISCORD_SHOW_SEARCH_QUERY, enabled)
 
     /** The line being sung, on one row above the player bar's transport (issue #66). */
     fun getWaveMode(): String = Prefs.getString(KEY_WAVE_MODE, "BALANCED") ?: "BALANCED"
@@ -825,13 +908,13 @@ class PlayerPreferences {
 
     fun getLyricsLineAnimation(): LyricsLineAnimation =
         runCatching { LyricsLineAnimation.valueOf(Prefs.getString(KEY_LYRICS_LINE_ANIMATION, null)!!) }
-            .getOrDefault(LyricsLineAnimation.SWEEP)
+            .getOrDefault(LyricsLineAnimation.FADE)
     fun setLyricsLineAnimation(style: LyricsLineAnimation) = Prefs.putString(KEY_LYRICS_LINE_ANIMATION, style.name)
     fun getLyricsSweepEnabled(): Boolean = getLyricsLineAnimation() == LyricsLineAnimation.SWEEP
     fun setLyricsSweepEnabled(enabled: Boolean) =
         setLyricsLineAnimation(if (enabled) LyricsLineAnimation.SWEEP else LyricsLineAnimation.FADE)
     fun lyricsSweepEnabledFlow(): Flow<Boolean> =
-        Prefs.stringFlow(KEY_LYRICS_LINE_ANIMATION, LyricsLineAnimation.SWEEP.name).map { it != LyricsLineAnimation.FADE.name }
+        Prefs.stringFlow(KEY_LYRICS_LINE_ANIMATION, LyricsLineAnimation.FADE.name).map { it == LyricsLineAnimation.SWEEP.name }
 
     fun getInstrumentalIndicatorStyle(): InstrumentalIndicatorStyle =
         InstrumentalIndicatorStyle.fromString(Prefs.getString(KEY_INSTRUMENTAL_INDICATOR, InstrumentalIndicatorStyle.DOTS.name))
@@ -958,6 +1041,12 @@ class PlayerPreferences {
     fun getDrmOnboardingDone(): Boolean = Prefs.getBoolean(KEY_DRM_ONBOARDING_DONE, false)
     fun setDrmOnboardingDone(done: Boolean) = Prefs.putBoolean(KEY_DRM_ONBOARDING_DONE, done)
 
+    /** The native Widevine module was set up successfully and not removed by the user since. */
+    fun getNativeCdmInstalled(): Boolean = Prefs.getBoolean(KEY_NATIVE_CDM_INSTALLED, false)
+    fun setNativeCdmInstalled(installed: Boolean) = Prefs.putBoolean(KEY_NATIVE_CDM_INSTALLED, installed)
+    fun getNativeCdmRepairAttemptAt(): Long = Prefs.getLong(KEY_NATIVE_CDM_REPAIR_AT, 0L)
+    fun setNativeCdmRepairAttemptAt(at: Long) = Prefs.putLong(KEY_NATIVE_CDM_REPAIR_AT, at)
+
     fun getDownloadDrmStreamsEnabled(): Boolean = Prefs.getBoolean(KEY_DOWNLOAD_DRM_STREAMS, true)
     fun setDownloadDrmStreamsEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_DOWNLOAD_DRM_STREAMS, enabled)
     fun getAutoUpdateEnabled(): Boolean = Prefs.getBoolean(KEY_AUTO_UPDATE, true)
@@ -998,6 +1087,12 @@ class PlayerPreferences {
     }
     fun setLyricsAlignment(align: LyricsAlignment) = Prefs.putString(KEY_LYRICS_ALIGNMENT, align.name)
 
+    fun getLyricsCentralPosition(): LyricsAlignment {
+        val name = Prefs.getString(KEY_LYRICS_CENTRAL_POSITION, LyricsAlignment.LEFT.name)
+        return try { LyricsAlignment.valueOf(name ?: LyricsAlignment.LEFT.name) } catch (_: Exception) { LyricsAlignment.LEFT }
+    }
+    fun setLyricsCentralPosition(position: LyricsAlignment) = Prefs.putString(KEY_LYRICS_CENTRAL_POSITION, position.name)
+
     fun getLyricsFullScreenAlignment(): LyricsAlignment {
         val name = Prefs.getString(KEY_LYRICS_FULLSCREEN_ALIGNMENT, LyricsAlignment.LEFT.name)
         return try { LyricsAlignment.valueOf(name!!) } catch (_: Exception) { LyricsAlignment.LEFT }
@@ -1034,9 +1129,6 @@ class PlayerPreferences {
     fun setLyricsSidebarDisplayStyle(style: LyricsDisplayStyle) =
         Prefs.putString(KEY_LYRICS_SIDEBAR_DISPLAY_STYLE, style.name)
 
-    fun getLyricsDuetViewEnabled(): Boolean = Prefs.getBoolean(KEY_LYRICS_DUET_VIEW, true)
-    fun setLyricsDuetViewEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_DUET_VIEW, enabled)
-
     fun getLyricsDuetBlacklist(): Set<String> = Prefs.getStringSet(KEY_LYRICS_DUET_BLACKLIST, emptySet())
     fun setLyricsDuetBlacklist(blacklist: Set<String>) = Prefs.putStringSet(KEY_LYRICS_DUET_BLACKLIST, blacklist)
     fun isTrackDuetBlacklisted(trackId: Long): Boolean = getLyricsDuetBlacklist().contains(trackId.toString())
@@ -1068,6 +1160,14 @@ class PlayerPreferences {
 
     fun getTrackDynamicTheme(): Boolean = Prefs.getBoolean(KEY_TRACK_DYNAMIC_THEME, false)
     fun setTrackDynamicTheme(enabled: Boolean) = Prefs.putBoolean(KEY_TRACK_DYNAMIC_THEME, enabled)
+
+    fun getFeedOfficialOnlyEnabled(): Boolean = Prefs.getBoolean("feed_official_only_enabled", false)
+    fun setFeedOfficialOnlyEnabled(enabled: Boolean) = Prefs.putBoolean("feed_official_only_enabled", enabled)
+    fun getFeedVideoSamplesEnabled(): Boolean = Prefs.getBoolean("feed_video_samples_enabled", false)
+    fun feedVideoSamplesFlow(): Flow<Boolean> = Prefs.booleanFlow("feed_video_samples_enabled", false)
+    fun setFeedVideoSamplesEnabled(enabled: Boolean) = Prefs.putBoolean("feed_video_samples_enabled", enabled)
+    fun getClipMaxHeight(): Int = Prefs.getInt("clip_max_height", 720)
+    fun setClipMaxHeight(height: Int) = Prefs.putInt("clip_max_height", height)
 
     fun getAnimatedCoversEnabled(): Boolean = Prefs.getBoolean(KEY_ANIMATED_COVERS, true)
     fun setAnimatedCoversEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_ANIMATED_COVERS, enabled)
@@ -1153,7 +1253,7 @@ class PlayerPreferences {
     fun getAppIconVariant(): String = Prefs.getString(KEY_APP_ICON_VARIANT, "default") ?: "default"
     fun setAppIconVariant(key: String) = Prefs.putString(KEY_APP_ICON_VARIANT, key)
     fun appIconVariantFlow(): Flow<String> =
-        Prefs.stringFlow(KEY_APP_ICON_VARIANT, "default").map { it ?: "default" }
+        Prefs.stringFlow(KEY_APP_ICON_VARIANT, "default").map { it ?: "default" }.distinctUntilChanged()
     fun getThemeMode(): AppThemeMode { val n = Prefs.getString(KEY_THEME_MODE, AppThemeMode.SYSTEM.name); return try { AppThemeMode.valueOf(n!!) } catch (_: Exception) { AppThemeMode.SYSTEM } }
     fun setThemeMode(mode: AppThemeMode) = Prefs.putString(KEY_THEME_MODE, mode.name)
     fun getPureBlack(): Boolean = Prefs.getBoolean(KEY_PURE_BLACK, false)
@@ -1199,6 +1299,10 @@ class PlayerPreferences {
     fun setQueuePreserveUpcomingOnJump(enabled: Boolean) = Prefs.putBoolean(KEY_QUEUE_PRESERVE_UPCOMING_ON_JUMP, enabled)
     fun getQueueAutoArchiveEnabled(): Boolean = Prefs.getBoolean(KEY_QUEUE_AUTO_ARCHIVE, false)
     fun setQueueAutoArchiveEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_QUEUE_AUTO_ARCHIVE, enabled)
+
+    fun getKeepPlayedTracksVisible(): Boolean = Prefs.getBoolean(KEY_KEEP_PLAYED_TRACKS_VISIBLE, false)
+    fun setKeepPlayedTracksVisible(enabled: Boolean) = Prefs.putBoolean(KEY_KEEP_PLAYED_TRACKS_VISIBLE, enabled)
+    fun keepPlayedTracksVisibleFlow(): Flow<Boolean> = Prefs.booleanFlow(KEY_KEEP_PLAYED_TRACKS_VISIBLE, false)
     fun getMixDislikedTrackIds(): Set<Long> {
         val json = Prefs.getString(KEY_MIX_DISLIKED_TRACK_IDS, null) ?: return emptySet()
         return try {
@@ -1264,6 +1368,12 @@ class PlayerPreferences {
     fun getMiniPlayerHoverIllumination(): Boolean = Prefs.getBoolean(KEY_MINI_PLAYER_HOVER_ILLUMINATION, true)
     fun setMiniPlayerHoverIllumination(enabled: Boolean) = Prefs.putBoolean(KEY_MINI_PLAYER_HOVER_ILLUMINATION, enabled)
     fun miniPlayerHoverIlluminationFlow() = Prefs.booleanFlow(KEY_MINI_PLAYER_HOVER_ILLUMINATION, true)
+
+    fun getMiniPlayerCoverAsBackground(): Boolean = Prefs.getBoolean(KEY_MINI_PLAYER_COVER_AS_BACKGROUND, false)
+    fun setMiniPlayerCoverAsBackground(show: Boolean) = Prefs.putBoolean(KEY_MINI_PLAYER_COVER_AS_BACKGROUND, show)
+
+    fun getMiniPlayerProgressFill(): Boolean = Prefs.getBoolean(KEY_MINI_PLAYER_PROGRESS_FILL, false)
+    fun setMiniPlayerProgressFill(show: Boolean) = Prefs.putBoolean(KEY_MINI_PLAYER_PROGRESS_FILL, show)
 
     fun getMiniPlayerShowProgress(): Boolean = Prefs.getBoolean(KEY_MINI_PLAYER_SHOW_PROGRESS, true)
     fun setMiniPlayerShowProgress(show: Boolean) = Prefs.putBoolean(KEY_MINI_PLAYER_SHOW_PROGRESS, show)
@@ -1418,50 +1528,38 @@ class PlayerPreferences {
 
     fun getStopOnTaskClear(): Boolean = Prefs.getBoolean(KEY_STOP_ON_TASK_CLEAR, true)
     fun setStopOnTaskClear(enabled: Boolean) = Prefs.putBoolean(KEY_STOP_ON_TASK_CLEAR, enabled)
+
+    internal fun getBackgroundPlaybackShortcuts() = Prefs.getBoolean(KEY_BACKGROUND_PLAYBACK_SHORTCUTS, true)
+    internal fun setBackgroundPlaybackShortcuts(enabled: Boolean) = Prefs.putBoolean(KEY_BACKGROUND_PLAYBACK_SHORTCUTS, enabled)
+    internal fun backgroundPlaybackShortcutsFlow() = Prefs.booleanFlow(KEY_BACKGROUND_PLAYBACK_SHORTCUTS, true)
     fun stopOnTaskClearFlow(): Flow<Boolean> = Prefs.booleanFlow(KEY_STOP_ON_TASK_CLEAR, true)
 
-    fun getLyricsAppleEffectEnabled(): Boolean = Prefs.getBoolean(KEY_LYRICS_APPLE_EFFECT, true)
-    fun setLyricsAppleEffectEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_APPLE_EFFECT, enabled)
+    fun getLyricsAppleEffectEnabled(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}apple_effect", true)
 
-    fun getLyricsUiStyle(): LyricsUiStyle {
-        val name = Prefs.getString(KEY_LYRICS_UI_STYLE, LyricsUiStyle.ENHANCED.name)
-        return try {
-            LyricsUiStyle.valueOf(name ?: LyricsUiStyle.ENHANCED.name)
-        } catch (_: Exception) {
-            LyricsUiStyle.ENHANCED
-        }
-    }
-    fun setLyricsUiStyle(style: LyricsUiStyle) = Prefs.putString(KEY_LYRICS_UI_STYLE, style.name)
+    fun setLyricsAppleEffectEnabled(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}apple_effect", enabled)
 
-    fun getLyricsFullScreenUiStyle(): LyricsUiStyle {
-        val name = Prefs.getString(KEY_LYRICS_FULLSCREEN_UI_STYLE, LyricsUiStyle.ENHANCED.name)
-        return try {
-            LyricsUiStyle.valueOf(name ?: LyricsUiStyle.ENHANCED.name)
-        } catch (_: Exception) {
-            LyricsUiStyle.ENHANCED
-        }
-    }
-    fun setLyricsFullScreenUiStyle(style: LyricsUiStyle) = Prefs.putString(KEY_LYRICS_FULLSCREEN_UI_STYLE, style.name)
+    fun setLyricsAppleEffectEnabled(enabled: Boolean) =
+        setLyricsAppleEffectEnabled(LyricsSurfaceMode.CENTRAL, enabled)
 
-    fun getLyricsSidebarUiStyle(): LyricsUiStyle {
-        val name = Prefs.getString(KEY_LYRICS_SIDEBAR_UI_STYLE, LyricsUiStyle.CLASSIC.name)
-        return try {
-            LyricsUiStyle.valueOf(name ?: LyricsUiStyle.CLASSIC.name)
-        } catch (_: Exception) {
-            LyricsUiStyle.CLASSIC
-        }
+    fun getLyricsUiStyle(): LyricsUiStyle = LyricsUiStyle.ENHANCED
+    fun setLyricsUiStyle(style: LyricsUiStyle) {
+        Prefs.putString(KEY_LYRICS_UI_STYLE, LyricsUiStyle.ENHANCED.name)
     }
-    fun setLyricsSidebarUiStyle(style: LyricsUiStyle) = Prefs.putString(KEY_LYRICS_SIDEBAR_UI_STYLE, style.name)
 
-    fun getLyricsFont(): LyricsFont {
-        val name = Prefs.getString(KEY_LYRICS_FONT, LyricsFont.APPLE.name)
-        return try {
-            LyricsFont.valueOf(name ?: LyricsFont.APPLE.name)
-        } catch (_: Exception) {
-            LyricsFont.APPLE
-        }
+    fun getLyricsFullScreenUiStyle(): LyricsUiStyle = LyricsUiStyle.ENHANCED
+    fun setLyricsFullScreenUiStyle(style: LyricsUiStyle) {
+        Prefs.putString(KEY_LYRICS_FULLSCREEN_UI_STYLE, LyricsUiStyle.ENHANCED.name)
     }
-    fun setLyricsFont(font: LyricsFont) = Prefs.putString(KEY_LYRICS_FONT, font.name)
+
+    fun getLyricsSidebarUiStyle(): LyricsUiStyle = LyricsUiStyle.ENHANCED
+    fun setLyricsSidebarUiStyle(style: LyricsUiStyle) {
+        Prefs.putString(KEY_LYRICS_SIDEBAR_UI_STYLE, LyricsUiStyle.ENHANCED.name)
+    }
+
+    fun getLyricsFont(): LyricsFont = getLyricsFont(LyricsSurfaceMode.CENTRAL)
+    fun setLyricsFont(font: LyricsFont) = setLyricsFont(LyricsSurfaceMode.CENTRAL, font)
 
     fun getPlayerSliderStyle(): PlayerSliderStyle {
         val name = Prefs.getString(KEY_PLAYER_SLIDER_STYLE, PlayerSliderStyle.WAVY.name)
@@ -1512,25 +1610,59 @@ class PlayerPreferences {
         Prefs.getBoolean(KEY_LYRICS_SIDEBAR_LINE_BLUR, true)
     fun setLyricsSidebarLineBlurEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_SIDEBAR_LINE_BLUR, enabled)
 
-    fun getLyricsLrcBounceEnabled(): Boolean = Prefs.getBoolean(KEY_LYRICS_LRC_BOUNCE_ENABLED, true)
+    fun getLyricsLrcBounceEnabled(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}lrc_bounce_enabled", true)
 
-    /** Backing vocals in round brackets drawn as their own smaller line under the sung one. */
-    fun getLyricsSplitBackingVocals(): Boolean = Prefs.getBoolean(KEY_LYRICS_SPLIT_BACKING_VOCALS, true)
-    fun setLyricsSplitBackingVocals(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_SPLIT_BACKING_VOCALS, enabled)
+    fun setLyricsLrcBounceEnabled(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}lrc_bounce_enabled", enabled)
 
-    /** Lines timed by the line only light up word by word as they start, instead of all at once. */
-    fun getLyricsRevealWords(): Boolean = Prefs.getBoolean(KEY_LYRICS_REVEAL_WORDS, false)
-    fun setLyricsRevealWords(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_REVEAL_WORDS, enabled)
-    fun setLyricsLrcBounceEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_LRC_BOUNCE_ENABLED, enabled)
+    fun setLyricsLrcBounceEnabled(enabled: Boolean) =
+        setLyricsLrcBounceEnabled(LyricsSurfaceMode.CENTRAL, enabled)
 
-    fun getLyricsBounceFactor(): Float = Prefs.getFloat(KEY_LYRICS_BOUNCE_FACTOR, 1.0f)
-    fun setLyricsBounceFactor(factor: Float) = Prefs.putFloat(KEY_LYRICS_BOUNCE_FACTOR, factor)
+    fun getLyricsSplitBackingVocals(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}split_backing_vocals", true)
 
-    fun getLyricsGlowFactor(): Float = Prefs.getFloat(KEY_LYRICS_GLOW_FACTOR, 1.0f)
-    fun setLyricsGlowFactor(factor: Float) = Prefs.putFloat(KEY_LYRICS_GLOW_FACTOR, factor)
+    fun setLyricsSplitBackingVocals(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}split_backing_vocals", enabled)
 
-    fun getLyricsFillTransitionWidth(): Float = Prefs.getFloat(KEY_LYRICS_FILL_TRANSITION_WIDTH, 8.0f)
-    fun setLyricsFillTransitionWidth(width: Float) = Prefs.putFloat(KEY_LYRICS_FILL_TRANSITION_WIDTH, width)
+    fun setLyricsSplitBackingVocals(enabled: Boolean) =
+        setLyricsSplitBackingVocals(LyricsSurfaceMode.CENTRAL, enabled)
+
+    fun getLyricsRevealWords(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}reveal_words", false)
+
+    fun setLyricsRevealWords(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}reveal_words", enabled)
+
+    fun setLyricsRevealWords(enabled: Boolean) =
+        setLyricsRevealWords(LyricsSurfaceMode.CENTRAL, enabled)
+
+    fun getLyricsBounceFactor(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Float =
+        Prefs.getFloat("${mode.keyPrefix}bounce_factor", 1.0f)
+
+    fun setLyricsBounceFactor(mode: LyricsSurfaceMode, factor: Float) =
+        Prefs.putFloat("${mode.keyPrefix}bounce_factor", factor)
+
+    fun setLyricsBounceFactor(factor: Float) =
+        setLyricsBounceFactor(LyricsSurfaceMode.CENTRAL, factor)
+
+    fun getLyricsGlowFactor(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Float =
+        Prefs.getFloat("${mode.keyPrefix}glow_factor", 1.0f)
+
+    fun setLyricsGlowFactor(mode: LyricsSurfaceMode, factor: Float) =
+        Prefs.putFloat("${mode.keyPrefix}glow_factor", factor)
+
+    fun setLyricsGlowFactor(factor: Float) =
+        setLyricsGlowFactor(LyricsSurfaceMode.CENTRAL, factor)
+
+    fun getLyricsFillTransitionWidth(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Float =
+        Prefs.getFloat("${mode.keyPrefix}fill_transition_width", 8.0f)
+
+    fun setLyricsFillTransitionWidth(mode: LyricsSurfaceMode, width: Float) =
+        Prefs.putFloat("${mode.keyPrefix}fill_transition_width", width)
+
+    fun setLyricsFillTransitionWidth(width: Float) =
+        setLyricsFillTransitionWidth(LyricsSurfaceMode.CENTRAL, width)
 
     fun getLyricsLineSpacing(): Float = Prefs.getFloat(KEY_LYRICS_LINE_SPACING, 0.0f).coerceIn(0f, 48f)
     fun setLyricsLineSpacing(spacing: Float) = Prefs.putFloat(KEY_LYRICS_LINE_SPACING, spacing.coerceIn(0f, 48f))
@@ -1538,8 +1670,8 @@ class PlayerPreferences {
     fun getLyricsFullScreenLineSpacing(): Float = Prefs.getFloat(KEY_LYRICS_FULLSCREEN_LINE_SPACING, 0.0f).coerceIn(0f, 64f)
     fun setLyricsFullScreenLineSpacing(spacing: Float) = Prefs.putFloat(KEY_LYRICS_FULLSCREEN_LINE_SPACING, spacing.coerceIn(0f, 64f))
 
-    fun getLyricsSidebarLineSpacing(): Float = Prefs.getFloat(KEY_LYRICS_SIDEBAR_LINE_SPACING, 0.0f).coerceIn(0f, 32f)
-    fun setLyricsSidebarLineSpacing(spacing: Float) = Prefs.putFloat(KEY_LYRICS_SIDEBAR_LINE_SPACING, spacing.coerceIn(0f, 32f))
+    fun getLyricsSidebarLineSpacing(): Float = Prefs.getFloat(KEY_LYRICS_SIDEBAR_LINE_SPACING, 0.0f).coerceIn(0f, 48f)
+    fun setLyricsSidebarLineSpacing(spacing: Float) = Prefs.putFloat(KEY_LYRICS_SIDEBAR_LINE_SPACING, spacing.coerceIn(0f, 48f))
 
     fun getLyricsActiveScale(): Float = Prefs.getFloat(KEY_LYRICS_ACTIVE_SCALE, 1.00f).coerceIn(1.00f, 1.30f)
     fun setLyricsActiveScale(scale: Float) = Prefs.putFloat(KEY_LYRICS_ACTIVE_SCALE, scale.coerceIn(1.00f, 1.30f))
@@ -1556,8 +1688,8 @@ class PlayerPreferences {
     fun getLyricsFullScreenHorizontalMargin(): Float = Prefs.getFloat(KEY_LYRICS_FULLSCREEN_HORIZONTAL_MARGIN, 0.0f).coerceIn(0f, 160f)
     fun setLyricsFullScreenHorizontalMargin(margin: Float) = Prefs.putFloat(KEY_LYRICS_FULLSCREEN_HORIZONTAL_MARGIN, margin.coerceIn(0f, 160f))
 
-    fun getLyricsSidebarHorizontalMargin(): Float = Prefs.getFloat(KEY_LYRICS_SIDEBAR_HORIZONTAL_MARGIN, 0.0f).coerceIn(0f, 48f)
-    fun setLyricsSidebarHorizontalMargin(margin: Float) = Prefs.putFloat(KEY_LYRICS_SIDEBAR_HORIZONTAL_MARGIN, margin.coerceIn(0f, 48f))
+    fun getLyricsSidebarHorizontalMargin(): Float = Prefs.getFloat(KEY_LYRICS_SIDEBAR_HORIZONTAL_MARGIN, 0.0f).coerceIn(0f, 64f)
+    fun setLyricsSidebarHorizontalMargin(margin: Float) = Prefs.putFloat(KEY_LYRICS_SIDEBAR_HORIZONTAL_MARGIN, margin.coerceIn(0f, 64f))
 
     fun getLyricsVerticalOffset(): Float = Prefs.getFloat(KEY_LYRICS_VERTICAL_OFFSET, 0.38f).coerceIn(0.20f, 0.60f)
     fun setLyricsVerticalOffset(offset: Float) = Prefs.putFloat(KEY_LYRICS_VERTICAL_OFFSET, offset.coerceIn(0.20f, 0.60f))
@@ -1565,15 +1697,77 @@ class PlayerPreferences {
     fun getLyricsFullScreenVerticalOffset(): Float = Prefs.getFloat(KEY_LYRICS_FULLSCREEN_VERTICAL_OFFSET, 0.38f).coerceIn(0.20f, 0.60f)
     fun setLyricsFullScreenVerticalOffset(offset: Float) = Prefs.putFloat(KEY_LYRICS_FULLSCREEN_VERTICAL_OFFSET, offset.coerceIn(0.20f, 0.60f))
 
-    fun getLyricsSidebarVerticalOffset(): Float = Prefs.getFloat(KEY_LYRICS_SIDEBAR_VERTICAL_OFFSET, 0.38f).coerceIn(0.20f, 0.60f)
+    fun getLyricsSidebarVerticalOffset(): Float = Prefs.getFloat(KEY_LYRICS_SIDEBAR_VERTICAL_OFFSET, 0.36f).coerceIn(0.20f, 0.60f)
     fun setLyricsSidebarVerticalOffset(offset: Float) = Prefs.putFloat(KEY_LYRICS_SIDEBAR_VERTICAL_OFFSET, offset.coerceIn(0.20f, 0.60f))
 
+    fun getLyricsWordSyncEnabled(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}word_sync", true)
 
-    fun getLyricsWordSyncEnabled(): Boolean = Prefs.getBoolean(KEY_LYRICS_WORD_SYNC, true)
-    fun setLyricsWordSyncEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_WORD_SYNC, enabled)
+    fun setLyricsWordSyncEnabled(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}word_sync", enabled)
 
-    fun getLyricsTranslationEnabled(): Boolean = Prefs.getBoolean(KEY_LYRICS_TRANSLATION_ENABLED, false)
-    fun setLyricsTranslationEnabled(enabled: Boolean) = Prefs.putBoolean(KEY_LYRICS_TRANSLATION_ENABLED, enabled)
+    fun setLyricsWordSyncEnabled(enabled: Boolean) =
+        setLyricsWordSyncEnabled(LyricsSurfaceMode.CENTRAL, enabled)
+
+    fun getLyricsDuetViewEnabled(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}duet_view", true)
+
+    fun setLyricsDuetViewEnabled(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}duet_view", enabled)
+
+    fun getLyricsFont(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): LyricsFont {
+        val name = Prefs.getString("${mode.keyPrefix}font", LyricsFont.APPLE.name)
+        return runCatching { LyricsFont.valueOf(name ?: LyricsFont.APPLE.name) }.getOrDefault(LyricsFont.APPLE)
+    }
+
+    fun setLyricsFont(mode: LyricsSurfaceMode, font: LyricsFont) =
+        Prefs.putString("${mode.keyPrefix}font", font.name)
+
+    fun getLyricsSweepEnabled(mode: LyricsSurfaceMode): Boolean =
+        when (mode) {
+            LyricsSurfaceMode.CENTRAL -> getLyricsSweepEnabled()
+            else -> Prefs.getString("${mode.keyPrefix}line_animation_v2", LyricsLineAnimation.FADE.name) == LyricsLineAnimation.SWEEP.name
+        }
+
+    fun setLyricsSweepEnabled(mode: LyricsSurfaceMode, enabled: Boolean) {
+        when (mode) {
+            LyricsSurfaceMode.CENTRAL -> setLyricsSweepEnabled(enabled)
+            else -> Prefs.putString(
+                "${mode.keyPrefix}line_animation_v2",
+                if (enabled) LyricsLineAnimation.SWEEP.name else LyricsLineAnimation.FADE.name,
+            )
+        }
+    }
+
+    fun getInstrumentalIndicatorStyle(mode: LyricsSurfaceMode): InstrumentalIndicatorStyle =
+        when (mode) {
+            LyricsSurfaceMode.CENTRAL -> getInstrumentalIndicatorStyle()
+            else -> InstrumentalIndicatorStyle.fromString(
+                Prefs.getString("${mode.keyPrefix}instrumental_indicator_style", InstrumentalIndicatorStyle.DOTS.name)
+            )
+        }
+
+    fun setInstrumentalIndicatorStyle(mode: LyricsSurfaceMode, style: InstrumentalIndicatorStyle) {
+        when (mode) {
+            LyricsSurfaceMode.CENTRAL -> setInstrumentalIndicatorStyle(style)
+            else -> Prefs.putString("${mode.keyPrefix}instrumental_indicator_style", style.name)
+        }
+    }
+
+    fun getLyricsRomanizationEnabled(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}romanization_enabled", false)
+
+    fun setLyricsRomanizationEnabled(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}romanization_enabled", enabled)
+
+    fun getLyricsTranslationEnabled(mode: LyricsSurfaceMode = LyricsSurfaceMode.CENTRAL): Boolean =
+        Prefs.getBoolean("${mode.keyPrefix}translation_enabled", false)
+
+    fun setLyricsTranslationEnabled(mode: LyricsSurfaceMode, enabled: Boolean) =
+        Prefs.putBoolean("${mode.keyPrefix}translation_enabled", enabled)
+
+    fun getLyricsTranslationEnabled(): Boolean = getLyricsTranslationEnabled(LyricsSurfaceMode.CENTRAL)
+    fun setLyricsTranslationEnabled(enabled: Boolean) = setLyricsTranslationEnabled(LyricsSurfaceMode.CENTRAL, enabled)
 
     fun getLyricsTranslationLang(): String {
         val code = Prefs.getString(KEY_LYRICS_TRANSLATION_LANG, null)
@@ -1590,6 +1784,8 @@ class PlayerPreferences {
         var saved = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         val migrateDevices = !Prefs.getBoolean(KEY_PLAYER_BAR_DEVICES_MIGRATED, false)
         val migratePet = !Prefs.getBoolean(KEY_PLAYER_BAR_PET_MIGRATED, false)
+        val migrateTogether = !Prefs.getBoolean(KEY_PLAYER_BAR_TOGETHER_MIGRATED, false)
+        val migrateTogetherReactions = !Prefs.getBoolean(KEY_PLAYER_BAR_TOGETHER_REACTIONS_MIGRATED, false)
 
         if (migrateDevices) {
             // The Devices migration also saves the Player Design defaults for older profiles.
@@ -1607,7 +1803,13 @@ class PlayerPreferences {
         if (migratePet) {
             saved = saved + PLAYER_BAR_BUTTON_PET
         }
-        if (migrateDevices || migratePet) {
+        if (migrateTogether) {
+            saved = saved + PLAYER_BAR_BUTTON_TOGETHER
+        }
+        if (migrateTogetherReactions) {
+            saved = saved + PLAYER_BAR_BUTTON_TOGETHER_REACTIONS
+        }
+        if (migrateDevices || migratePet || migrateTogether || migrateTogetherReactions) {
             setPlayerBarButtons(saved)
         }
         return saved
@@ -1616,6 +1818,8 @@ class PlayerPreferences {
     fun setPlayerBarButtons(buttons: Set<String>) {
         Prefs.putBoolean(KEY_PLAYER_BAR_DEVICES_MIGRATED, true)
         Prefs.putBoolean(KEY_PLAYER_BAR_PET_MIGRATED, true)
+        Prefs.putBoolean(KEY_PLAYER_BAR_TOGETHER_MIGRATED, true)
+        Prefs.putBoolean(KEY_PLAYER_BAR_TOGETHER_REACTIONS_MIGRATED, true)
         Prefs.putString(KEY_PLAYER_BAR_BUTTONS, buttons.joinToString(","))
     }
 
@@ -1956,32 +2160,41 @@ class PlayerPreferences {
         Prefs.putString("paxsenix_api_key", key)
     }
 
-    fun savePlaybackState(track: Track?, position: Long, queue: List<Track>, context: PlaybackContext?, shuffleEnabled: Boolean, repeatMode: RepeatMode, saveQueue: Boolean = true) {
+    fun savePlaybackState(
+        track: Track?, position: Long, queue: List<Track>, context: PlaybackContext?,
+        shuffleEnabled: Boolean, repeatMode: RepeatMode, saveQueue: Boolean = true, queueIndex: Int = -1,
+    ) {
         if (!getPersistentQueueEnabled()) {
             Prefs.putBoolean(KEY_SHUFFLE_MODE, shuffleEnabled)
             Prefs.putString(KEY_REPEAT_MODE, repeatMode.name)
             Prefs.remove(KEY_TRACK_JSON)
+            Prefs.remove("last_queue_index")
             if (queueFile.exists()) queueFile.delete()
             positionPrefs.remove(KEY_POSITION)
             Prefs.remove(KEY_CONTEXT_JSON)
             return
         }
 
-        if (saveQueue && queue.isNotEmpty()) {
+        if (saveQueue) {
             synchronized(queueLock) {
-                try {
-                    val tempFile = File(queueFile.parentFile, "queue_cache.tmp")
-                    tempFile.writeText(gson.toJson(queue))
-                    // renameTo silently fails on Windows while the target exists, leaving the
-                    // persistent queue never updated; see AtomicFiles.replace for the why.
-                    com.alananasss.kittytune.core.AtomicFiles.replace(tempFile, queueFile)
-                } catch (e: Exception) {
-                    e.printStackTrace()
+                if (queue.isEmpty()) {
+                    queueFile.delete()
+                    Prefs.remove("last_queue_full_json")
+                } else {
+                    try {
+                        val tempFile = File(queueFile.parentFile, "queue_cache.tmp")
+                        tempFile.writeText(gson.toJson(queue))
+                        // renameTo silently fails on Windows while the target exists.
+                        com.alananasss.kittytune.core.AtomicFiles.replace(tempFile, queueFile)
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
                 }
             }
         }
 
-        track?.let { Prefs.putString(KEY_TRACK_JSON, gson.toJson(it)) }
+        if (track != null) Prefs.putString(KEY_TRACK_JSON, gson.toJson(track)) else Prefs.remove(KEY_TRACK_JSON)
+        Prefs.putInt("last_queue_index", queueIndex)
         Prefs.putString(KEY_CONTEXT_JSON, gson.toJson(context))
         if (getSavePositionEnabled()) positionPrefs.putLong(KEY_POSITION, position) else positionPrefs.remove(KEY_POSITION)
         Prefs.putBoolean(KEY_SHUFFLE_MODE, shuffleEnabled)
@@ -2000,9 +2213,77 @@ class PlayerPreferences {
     }
 
     fun saveEffects(state: AudioEffectsState) = Prefs.putString(KEY_EFFECTS, gson.toJson(state))
+
+    fun getAudioFxPresets(): Map<String, AudioFxPreset> {
+        val json = Prefs.getString(KEY_AUDIO_FX_PRESETS, null) ?: return emptyMap()
+        val saved = runCatching { com.google.gson.JsonParser.parseString(json) }.getOrNull()
+            ?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyMap()
+        val presets = LinkedHashMap<String, AudioFxPreset>()
+        for ((rawName, element) in saved.entrySet()) {
+            val name = rawName.trim().take(AudioFxPreset.MAX_NAME_LENGTH)
+            if (name.isEmpty() || presets.keys.any { it.equals(name, ignoreCase = true) }) continue
+            decodeAudioFxPreset(element)?.let { presets[name] = it }
+        }
+        return presets
+    }
+
+    fun saveAudioFxPresets(presets: Map<String, AudioFxPreset>) {
+        Prefs.putString(KEY_AUDIO_FX_PRESETS, gson.toJson(presets))
+    }
+
+    internal fun getAudioFxPresetActivation(): AudioFxPresetActivation? {
+        val json = Prefs.getString(KEY_AUDIO_FX_PRESET_ACTIVATION, null) ?: return null
+        val saved = runCatching { com.google.gson.JsonParser.parseString(json) }.getOrNull()
+            ?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val name = saved.get("name")?.takeIf { it.isJsonPrimitive }?.asString?.takeIf { it.isNotBlank() } ?: return null
+        val previous = decodeAudioFxPreset(saved.get("previous")) ?: return null
+        return AudioFxPresetActivation(name, previous)
+    }
+
+    /**
+     * Reads a preset whatever version of the app wrote it. Gson fills a missing field with null or zero
+     * rather than its Kotlin default, so a preset saved before an effect existed came back with holes in
+     * it; each part is laid over a default instance instead, and numbers that cannot be right fall back.
+     */
+    private fun decodeAudioFxPreset(element: com.google.gson.JsonElement?): AudioFxPreset? {
+        val saved = element?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        val effects = decodeWithDefaults(saved.get("effects"), AudioEffectsState(), AudioEffectsState::class.java) ?: return null
+        val equalizer = decodeWithDefaults(saved.get("equalizer"), EqualizerState(), EqualizerState::class.java) ?: EqualizerState()
+        val gains = List(16) { i ->
+            equalizer.bandGainsDb.getOrNull(i)?.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: 0f
+        }
+        val cleanEqualizer = equalizer.copy(
+            bandGainsDb = gains,
+            preampDb = equalizer.preampDb.takeIf { it.isFinite() }?.coerceIn(-12f, 12f) ?: 0f,
+        )
+        val speed = effects.speed.takeIf { it.isFinite() && it > 0f }?.coerceIn(0.5f, 2f) ?: 1f
+        return AudioFxPreset(effects.copy(speed = speed), cleanEqualizer).portable()
+    }
+
+    /** [defaults] with every field [element] holds that still makes a valid object laid on top. */
+    private fun <T : Any> decodeWithDefaults(element: com.google.gson.JsonElement?, defaults: T, type: Class<T>): T? {
+        val saved = element?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+        fun valid(value: T?): Boolean = value != null && runCatching { value.hashCode() }.isSuccess
+        val merged = gson.toJsonTree(defaults).asJsonObject
+        saved.entrySet().forEach { (key, value) -> if (!value.isJsonNull) merged.add(key, value) }
+        runCatching { gson.fromJson(merged, type) }.getOrNull()?.takeIf(::valid)?.let { return it }
+        // Something in there does not fit (an unknown enum, a string where a number was): keep the rest.
+        val safe = gson.toJsonTree(defaults).asJsonObject
+        for ((key, value) in saved.entrySet()) {
+            if (value.isJsonNull) continue
+            val attempt = safe.deepCopy().apply { add(key, value) }
+            if (valid(runCatching { gson.fromJson(attempt, type) }.getOrNull())) safe.add(key, value)
+        }
+        return runCatching { gson.fromJson(safe, type) }.getOrNull()?.takeIf(::valid)
+    }
+
+    internal fun saveAudioFxPresetActivation(activation: AudioFxPresetActivation?) {
+        Prefs.putString(KEY_AUDIO_FX_PRESET_ACTIVATION, activation?.let(gson::toJson))
+    }
     fun saveDownloadLocation(uriString: String?) = if (uriString != null) Prefs.putString(KEY_DOWNLOAD_DIR, uriString) else Prefs.remove(KEY_DOWNLOAD_DIR)
     fun getDownloadLocation(): String? = Prefs.getString(KEY_DOWNLOAD_DIR, null)
     fun getLastTrack(): Track? { if (!getPersistentQueueEnabled()) return null; val json = Prefs.getString(KEY_TRACK_JSON, null) ?: return null; return try { gson.fromJson(json, Track::class.java) } catch (_: Exception) { null } }
+    fun getLastQueueIndex(): Int = if (getPersistentQueueEnabled()) Prefs.getInt("last_queue_index", -1) else -1
     fun getLastPosition(): Long = if (getSavePositionEnabled()) positionPrefs.getLong(KEY_POSITION, 0L) else 0L
     fun getLastQueue(): List<Track> {
         if (!getPersistentQueueEnabled()) return emptyList()
@@ -2080,14 +2361,16 @@ class PlayerPreferences {
     }
 
     fun getPinnedAudioFx(): List<String> {
-        val json = Prefs.getString(KEY_PINNED_AUDIO_FX, null) ?: return DEFAULT_PINNED_AUDIO_FX
-        return try {
-            val type = object : TypeToken<List<String>>() {}.type
-            val list: List<String>? = gson.fromJson(json, type)
-            if (list.isNullOrEmpty()) DEFAULT_PINNED_AUDIO_FX else list
-        } catch (_: Exception) {
-            DEFAULT_PINNED_AUDIO_FX
-        }
+        val stored = Prefs.getString(KEY_PINNED_AUDIO_FX, null)
+        val json = stored ?: Prefs.getString(KEY_LEGACY_PINNED_AUDIO_FX, null)
+        val pinned = json?.let { raw ->
+            runCatching {
+                val type = object : TypeToken<List<String?>>() {}.type
+                gson.fromJson<List<String?>>(raw, type)?.filterNotNull()?.distinct()
+            }.getOrNull()
+        } ?: DEFAULT_PINNED_AUDIO_FX
+        // Saved presets have a row of their own now; the grid holds effects only.
+        return pinned.filterNot(AudioFxPreset::isTileId)
     }
 
     fun setPinnedAudioFx(fxIds: List<String>) {

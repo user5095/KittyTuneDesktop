@@ -64,6 +64,8 @@ fun AudioPlaybackPage(playerViewModel: PlayerViewModel) {
     var continuousPlaybackEnabled by remember { mutableStateOf(prefs.getContinuousPlaybackEnabled()) }
     var stopOnTaskClear by remember { mutableStateOf(prefs.getStopOnTaskClear()) }
     var persistentQueueEnabled by remember { mutableStateOf(prefs.getPersistentQueueEnabled()) }
+    val keepPlayedTracksVisible by remember(prefs) { prefs.keepPlayedTracksVisibleFlow() }
+        .collectAsState(initial = prefs.getKeepPlayedTracksVisible())
     var savePositionEnabled by remember { mutableStateOf(prefs.getSavePositionEnabled()) }
     var youtubeFallbackEnabled by remember { mutableStateOf(prefs.getYouTubeFallbackEnabled()) }
     var hideVideoSongs by remember { mutableStateOf(prefs.getHideVideoSongs()) }
@@ -113,7 +115,7 @@ fun AudioPlaybackPage(playerViewModel: PlayerViewModel) {
         SettingsGroupTitle(str("settings_cat_playback"))
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             val isGuest = com.alananasss.kittytune.data.TokenManager.isGuestMode()
-            val totalVisibleItems = if (!isGuest) 13 else 12
+            val totalVisibleItems = if (!isGuest) 14 else 13
 
             SettingsItem(shape = getSettingsShape(totalVisibleItems, 0), title = str("pref_autoplay"), subtitle = str("pref_autoplay_sub"), hasSwitch = true, switchState = autoplayEnabled, onSwitchChange = { autoplayEnabled = it; prefs.setAutoplayEnabled(it) }, highlightKey = "pref_autoplay")
             SettingsItem(shape = getSettingsShape(totalVisibleItems, 1), title = str("pref_continuous_playback"), subtitle = str("pref_continuous_playback_sub"), hasSwitch = true, switchState = continuousPlaybackEnabled, onSwitchChange = { continuousPlaybackEnabled = it; prefs.setContinuousPlaybackEnabled(it) }, highlightKey = "pref_continuous_playback")
@@ -121,17 +123,27 @@ fun AudioPlaybackPage(playerViewModel: PlayerViewModel) {
             SettingsItem(shape = getSettingsShape(totalVisibleItems, 3), title = str("pref_persist_queue"), subtitle = str("pref_persist_queue_sub"), hasSwitch = true, switchState = persistentQueueEnabled, onSwitchChange = { persistentQueueEnabled = it; prefs.setPersistentQueueEnabled(it) }, highlightKey = "pref_persist_queue")
             SettingsItem(shape = getSettingsShape(totalVisibleItems, 4), title = str("pref_queue_preserve_upcoming"), subtitle = str("pref_queue_preserve_upcoming_sub"), hasSwitch = true, switchState = playerViewModel.isQueuePreserveUpcomingEnabled, onSwitchChange = { playerViewModel.toggleQueuePreserveUpcoming(it) }, highlightKey = "pref_queue_preserve_upcoming")
             SettingsItem(shape = getSettingsShape(totalVisibleItems, 5), title = str("pref_queue_auto_archive"), subtitle = str("pref_queue_auto_archive_sub"), hasSwitch = true, switchState = playerViewModel.isQueueAutoArchiveEnabled, onSwitchChange = { playerViewModel.toggleQueueAutoArchive(it) }, highlightKey = "pref_queue_auto_archive")
-            SettingsItem(shape = getSettingsShape(totalVisibleItems, 6), title = str("pref_save_position"), subtitle = str("pref_save_position_sub"), hasSwitch = true, switchState = savePositionEnabled, onSwitchChange = { savePositionEnabled = it; prefs.setSavePositionEnabled(it) }, highlightKey = "pref_save_position")
-            SettingsItem(shape = getSettingsShape(totalVisibleItems, 7), title = str("pref_youtube_fallback"), subtitle = str("pref_youtube_fallback_sub"), hasSwitch = true, switchState = youtubeFallbackEnabled, onSwitchChange = { youtubeFallbackEnabled = it; prefs.setYouTubeFallbackEnabled(it) }, highlightKey = "pref_youtube_fallback")
-            SettingsItem(shape = getSettingsShape(totalVisibleItems, 8), title = str("pref_precise_speed"), subtitle = str("pref_precise_speed_sub"), hasSwitch = true, switchState = playerViewModel.isPreciseSpeedEnabled, onSwitchChange = { playerViewModel.togglePreciseSpeedEnabled(it) }, highlightKey = "pref_precise_speed")
-            SettingsItem(shape = getSettingsShape(totalVisibleItems, 9), title = str("pref_hide_video_songs"), subtitle = str("pref_hide_video_songs_sub"), hasSwitch = true, switchState = hideVideoSongs, onSwitchChange = { hideVideoSongs = it; prefs.setHideVideoSongs(it) }, highlightKey = "pref_hide_video_songs")
-            SettingsItem(shape = getSettingsShape(totalVisibleItems, 10), title = str("pref_hide_youtube_shorts"), subtitle = str("pref_hide_youtube_shorts_sub"), hasSwitch = true, switchState = hideYoutubeShorts, onSwitchChange = { hideYoutubeShorts = it; prefs.setHideYoutubeShorts(it) }, highlightKey = "pref_hide_youtube_shorts")
+            SettingsItem(
+                shape = getSettingsShape(totalVisibleItems, 6),
+                title = str("pref_keep_played_tracks_visible"),
+                subtitle = str("pref_keep_played_tracks_visible_sub"),
+                hasSwitch = true,
+                switchState = keepPlayedTracksVisible,
+                onSwitchChange = prefs::setKeepPlayedTracksVisible,
+                highlightKey = "pref_keep_played_tracks_visible",
+            )
+            SettingsItem(shape = getSettingsShape(totalVisibleItems, 7), title = str("pref_save_position"), subtitle = str("pref_save_position_sub"), hasSwitch = true, switchState = savePositionEnabled, onSwitchChange = { savePositionEnabled = it; prefs.setSavePositionEnabled(it) }, highlightKey = "pref_save_position")
+            SettingsItem(shape = getSettingsShape(totalVisibleItems, 8), title = str("pref_youtube_fallback"), subtitle = str("pref_youtube_fallback_sub"), hasSwitch = true, switchState = youtubeFallbackEnabled, onSwitchChange = { youtubeFallbackEnabled = it; prefs.setYouTubeFallbackEnabled(it) }, highlightKey = "pref_youtube_fallback")
+            SettingsItem(shape = getSettingsShape(totalVisibleItems, 9), title = str("pref_precise_speed"), subtitle = str("pref_precise_speed_sub"), hasSwitch = true, switchState = playerViewModel.isPreciseSpeedEnabled, onSwitchChange = { playerViewModel.togglePreciseSpeedEnabled(it) }, highlightKey = "pref_precise_speed")
+            SettingsItem(shape = getSettingsShape(totalVisibleItems, 10), title = str("pref_hide_video_songs"), subtitle = str("pref_hide_video_songs_sub"), hasSwitch = true, switchState = hideVideoSongs, onSwitchChange = { hideVideoSongs = it; prefs.setHideVideoSongs(it) }, highlightKey = "pref_hide_video_songs")
+            SettingsItem(shape = getSettingsShape(totalVisibleItems, 11), title = str("pref_hide_youtube_shorts"), subtitle = str("pref_hide_youtube_shorts_sub"), hasSwitch = true, switchState = hideYoutubeShorts, onSwitchChange = { hideYoutubeShorts = it; prefs.setHideYoutubeShorts(it) }, highlightKey = "pref_hide_youtube_shorts")
 
             if (!isGuest) {
                 var scHistorySyncEnabled by remember { mutableStateOf(prefs.getSoundCloudHistorySyncEnabled()) }
                 SettingsItem(
-                    shape = getSettingsShape(totalVisibleItems, 11),
+                    shape = getSettingsShape(totalVisibleItems, 12),
                     title = str("pref_sc_sync_title"),
+                    highlightKey = "pref_sc_sync_title",
                     subtitle = str("pref_sc_sync_sub"),
                     hasSwitch = true,
                     switchState = scHistorySyncEnabled,
@@ -143,8 +155,9 @@ fun AudioPlaybackPage(playerViewModel: PlayerViewModel) {
             }
 
             SettingsItem(
-                shape = getSettingsShape(totalVisibleItems, if (!isGuest) 12 else 11),
+                shape = getSettingsShape(totalVisibleItems, if (!isGuest) 13 else 12),
                 title = str("pref_seek_wheel_step"),
+                highlightKey = "pref_seek_wheel_step",
                 subtitle = str(
                     "pref_seek_wheel_step_value",
                     seekWheelSeconds.let { s ->
@@ -439,6 +452,7 @@ fun AudioQualityPage(playerViewModel: PlayerViewModel) {
             SettingsItem(
                 shape = getSettingsShape(5, 0),
                 title = str("pref_audio_device_title"),
+                highlightKey = "pref_audio_device_title",
                 subtitle = if (currentDevice.isEmpty()) {
                     systemDefaultSinkDesc ?: str("pref_audio_device_default")
                 } else {
@@ -450,6 +464,7 @@ fun AudioQualityPage(playerViewModel: PlayerViewModel) {
             SettingsItem(
                 shape = getSettingsShape(5, 1),
                 title = str("pref_quality"),
+                highlightKey = "pref_quality",
                 subtitle = if (audioQuality == "HIGH") str("quality_high") else str("quality_low"),
                 onClick = { showQualityDialog = true }
             )
@@ -726,6 +741,7 @@ fun AudioTransitionsPage(playerViewModel: PlayerViewModel) {
                         bottomEnd = 24.dp
                     ),
                     title = str("label_duration"),
+                    highlightKey = "crossfade_duration",
                     subtitle = str("pref_crossfade_duration").replace("%d", crossfadeDuration.toString()),
                     onClick = { showCrossfadeDurationDialog = true }
                 )
@@ -784,18 +800,21 @@ fun AudioTransitionsPage(playerViewModel: PlayerViewModel) {
                     SettingsItem(
                         shape = RoundedCornerShape(4.dp),
                         title = str(com.alananasss.kittytune.R.string.automix_overlap_mode),
+                        highlightKey = "automix_overlap_mode",
                         subtitle = automixOverlapLabel,
                         onClick = { showAutomixOverlapDialog = true }
                     )
                     SettingsItem(
                         shape = RoundedCornerShape(4.dp),
                         title = str(com.alananasss.kittytune.R.string.automix_start_offset),
+                        highlightKey = "automix_start_offset",
                         subtitle = automixStartOffsetLabel,
                         onClick = { showAutomixStartOffsetDialog = true }
                     )
                     SettingsItem(
                         shape = RoundedCornerShape(4.dp),
                         title = str(com.alananasss.kittytune.R.string.automix_tempo_match),
+                        highlightKey = "automix_tempo_match",
                         subtitle = str(com.alananasss.kittytune.R.string.automix_tempo_match_desc),
                         hasSwitch = true,
                         switchState = automixTempoMatch,
@@ -807,6 +826,7 @@ fun AudioTransitionsPage(playerViewModel: PlayerViewModel) {
                     SettingsItem(
                         shape = RoundedCornerShape(4.dp),
                         title = str(com.alananasss.kittytune.R.string.automix_harmonic_mix),
+                        highlightKey = "automix_harmonic_mix",
                         subtitle = str(com.alananasss.kittytune.R.string.automix_harmonic_mix_desc),
                         hasSwitch = true,
                         switchState = automixHarmonicMix,
@@ -818,6 +838,7 @@ fun AudioTransitionsPage(playerViewModel: PlayerViewModel) {
                     SettingsItem(
                         shape = RoundedCornerShape(4.dp),
                         title = str(com.alananasss.kittytune.R.string.automix_dynamic_mix),
+                        highlightKey = "automix_dynamic_mix",
                         subtitle = str(com.alananasss.kittytune.R.string.automix_dynamic_mix_desc),
                         hasSwitch = true,
                         switchState = automixDynamicMix,
@@ -829,6 +850,7 @@ fun AudioTransitionsPage(playerViewModel: PlayerViewModel) {
                     SettingsItem(
                         shape = RoundedCornerShape(4.dp),
                         title = str(com.alananasss.kittytune.R.string.automix_bass_ducking),
+                        highlightKey = "automix_bass_ducking",
                         subtitle = str(com.alananasss.kittytune.R.string.automix_bass_ducking_desc),
                         hasSwitch = true,
                         switchState = automixBassDucking,
@@ -845,6 +867,7 @@ fun AudioTransitionsPage(playerViewModel: PlayerViewModel) {
                             bottomEnd = 24.dp
                         ),
                         title = str(com.alananasss.kittytune.R.string.automix_debug),
+                        highlightKey = "automix_debug",
                         subtitle = str(com.alananasss.kittytune.R.string.automix_debug_desc),
                         hasSwitch = true,
                         switchState = automixDebugOverlay,
@@ -915,6 +938,7 @@ fun AudioSleepTimerPage() {
                     bottomEnd = fadeBottomRadius
                 ),
                 title = str("sleep_timer_fade_title"),
+                highlightKey = "sleep_timer_fade_title",
                 subtitle = str("sleep_timer_fade_subtitle").replace("%1\$d", fadeDuration.toString()),
                 hasSwitch = true,
                 switchState = fadeEnabled,
@@ -937,6 +961,7 @@ fun AudioSleepTimerPage() {
                         bottomEnd = 24.dp
                     ),
                     title = str("label_duration"),
+                    highlightKey = "sleep_fade_duration",
                     subtitle = str("sleep_timer_fade_subtitle").replace("%1\$d", fadeDuration.toString()),
                     onClick = { showFadeDurationDialog = true }
                 )

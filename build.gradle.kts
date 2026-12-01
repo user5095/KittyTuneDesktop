@@ -1,5 +1,6 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import java.io.FileOutputStream
+import java.nio.file.Files
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -12,9 +13,17 @@ plugins {
 }
 
 group = "com.alananasss"
-version = "1.6.0"
+version = "1.9.0"
 
 val desktopIsWindows = System.getProperty("os.name").startsWith("Windows", ignoreCase = true)
+val desktopIsLinux = System.getProperty("os.name").startsWith("Linux", ignoreCase = true)
+// 0.157.0 fixes creation of the offscreen OpenGL context used by Linux floating windows.
+val linuxSkikoVersion = "0.157.0"
+val linuxSkikoRuntime = if (System.getProperty("os.arch") == "aarch64") {
+    "skiko-awt-runtime-linux-arm64"
+} else {
+    "skiko-awt-runtime-linux-x64"
+}
 // Keep Windows app images separate by version, including when an older build is running.
 val desktopDistributionDirectory = layout.buildDirectory.dir(
     if (desktopIsWindows) "compose/binaries/${project.version}" else "compose/binaries"
@@ -32,6 +41,14 @@ val packagingJdkHome: String by lazy {
 repositories {
     google()
     mavenCentral()
+    if (desktopIsLinux) {
+        maven("https://packages.jetbrains.team/maven/p/cmp/dev") {
+            content {
+                includeVersion("org.jetbrains.skiko", "skiko-awt", linuxSkikoVersion)
+                includeVersion("org.jetbrains.skiko", linuxSkikoRuntime, linuxSkikoVersion)
+            }
+        }
+    }
     maven("https://central.sonatype.com/repository/maven-snapshots")
     maven("https://oss.sonatype.org/content/repositories/snapshots")
     maven("https://jitpack.io") {
@@ -50,20 +67,23 @@ dependencies {
     implementation("org.apache.commons:commons-compress:1.28.0")
     implementation("org.tukaani:xz:1.12")
     implementation("com.github.z-huang.InnerTune:lrclib:0.5.10")
-    implementation("com.github.z-huang.InnerTune:kugou:0.5.10")
+    implementation("com.github.houbb:opencc4j:1.14.0")
     implementation(compose.desktop.currentOs)
+    if (desktopIsLinux) {
+        implementation("org.jetbrains.skiko:skiko-awt:$linuxSkikoVersion")
+        runtimeOnly("org.jetbrains.skiko:$linuxSkikoRuntime:$linuxSkikoVersion")
+    }
     implementation("com.mocharealm.accompanist:lyrics-ui:1.0.19") {
         if (!desktopIsWindows) {
             exclude(group = "org.jetbrains.compose.desktop", module = "desktop-jvm-windows-x64")
             exclude(group = "org.jetbrains.skiko", module = "skiko-awt-runtime-windows-x64")
         }
     }
-    implementation("com.mocharealm.accompanist:lyrics-core:0.5.0")
+    implementation("com.mocharealm.accompanist:lyrics-core:0.5.1")
     implementation("org.jetbrains.compose.material3:material3:1.13.0-beta02")
     implementation(compose.materialIconsExtended)
     implementation(compose.components.resources)
 
-    implementation(project(":kizzy"))
     implementation(project(":shazamkit"))
     implementation(project(":innertube"))
 
@@ -95,7 +115,7 @@ dependencies {
 
     implementation("net.jthink:jaudiotagger:3.0.1")
     implementation("com.mpatric:mp3agic:0.9.1")
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.26.2")
+    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.1")
 
     val javacvVersion = "1.5.10"
     implementation("org.bytedeco:javacv:$javacvVersion") {
@@ -165,6 +185,14 @@ dependencies {
 // `-PuiScale=1.5` runs the tests as on a display scaled to 150%. AWT reads the property once at start-up,
 // which is why it is a JVM argument of the test task and not something a test could set for itself.
 tasks.withType<Test>().configureEach {
+    val profileName = if (name == "headlessTest") "test-profile" else "test-profile-$name"
+    val profile = layout.buildDirectory.dir(profileName).get().asFile
+    systemProperty("user.home", File(profile, "home").absolutePath)
+    environment("APPDATA", File(profile, "roaming").absolutePath)
+    environment("LOCALAPPDATA", File(profile, "local").absolutePath)
+    systemProperty("java.io.tmpdir", File(profile, "tmp").absolutePath)
+    doFirst { listOf("home", "roaming", "local", "tmp").forEach { File(profile, it).mkdirs() } }
+
     // Private session buses change between runs; do not reuse a cached, dead bus address
     // or a previous skipped test result from another bus/configuration.
     providers.environmentVariable("ALSA_CONFIG_PATH").orNull?.let {
@@ -173,6 +201,14 @@ tasks.withType<Test>().configureEach {
     }
     inputs.property("liveLinuxAudioTest", providers.environmentVariable("KITTYTUNE_LINUX_AUDIO_TEST").orElse(""))
     providers.environmentVariable("KITTYTUNE_LINUX_AUDIO_TEST").orNull?.let { environment("KITTYTUNE_LINUX_AUDIO_TEST", it) }
+    val liveServices = providers.environmentVariable("KITTYTUNE_TEST_LIVE_SERVICES").orElse("")
+    inputs.property("liveServiceTests", liveServices)
+    environment("KITTYTUNE_TEST_LIVE_SERVICES", liveServices.get())
+    providers.environmentVariable("KITTYTUNE_AI_FIXTURES").orNull?.let {
+        val fixtures = file(it)
+        inputs.dir(fixtures).withPropertyName("aiTestFixtures")
+        environment("KITTYTUNE_AI_FIXTURES", fixtures.absolutePath)
+    }
     inputs.property("mprisSessionBus", providers.environmentVariable("DBUS_SESSION_BUS_ADDRESS").orElse(""))
     inputs.property("mprisIiConfig", providers.environmentVariable("KITTYTUNE_II_CONFIG").orElse(""))
     providers.environmentVariable("DBUS_SESSION_BUS_ADDRESS").orNull?.let { environment("DBUS_SESSION_BUS_ADDRESS", it) }
@@ -453,11 +489,18 @@ compose.desktop {
                 infoPlist {
                     extraKeysRawXml = """
                         <key>CFBundleURLTypes</key>
-                        <array><dict>
+                        <array>
+                        <dict>
                             <key>CFBundleURLName</key><string>SoundCloud OAuth</string>
                             <key>CFBundleURLSchemes</key><array><string>sc</string></array>
                             <key>CFBundleTypeRole</key><string>Viewer</string>
-                        </dict></array>
+                        </dict>
+                        <dict>
+                            <key>CFBundleURLName</key><string>KittyTune Live Session</string>
+                            <key>CFBundleURLSchemes</key><array><string>kittytune</string></array>
+                            <key>CFBundleTypeRole</key><string>Viewer</string>
+                        </dict>
+                        </array>
                     """.trimIndent()
                 }
                 appCategory = "public.app-category.music"
@@ -620,18 +663,6 @@ val compileNativeWidevine = tasks.register<Exec>("compileNativeWidevine") {
     }
 }
 
-val compileWindowsSmtcBridge = tasks.register<Exec>("compileWindowsSmtcBridge") {
-    description = "Builds the Windows media bridge from source into generated resources."
-    enabled = desktopIsWindows
-    val outDir = layout.buildDirectory.dir("generated/native-resources/native")
-    inputs.files("scripts/build-smtc-bridge.ps1", "src/main/resources/native/WindowsSmtcBridge.cs",
-        "src/main/resources/icons/kittytune.ico")
-    outputs.file(outDir.map { it.file("WindowsSmtcBridge.exe") })
-    commandLine("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-        "-File", project.file("scripts/build-smtc-bridge.ps1").absolutePath,
-        "-OutDir", outDir.get().asFile.absolutePath)
-}
-
 val compileCdmNativeHost = tasks.register<Exec>("compileCdmNativeHost") {
     description = "Builds the native Linux-CDM host (ktcdm.exe) from source into generated resources."
     enabled = desktopIsWindows
@@ -670,14 +701,12 @@ sourceSets.main {
     resources.exclude("native/**/demucs*")
     if (desktopIsWindows) {
         resources.exclude("icons/kittytune.icns")
-        resources.exclude("native/WindowsSmtcBridge.exe")
         resources.exclude("native/linux-x86_64/**")
         resources.exclude("native/*.so")
         resources.exclude("native/*.dylib")
     } else if (isLinux) {
         resources.exclude("icons/kittytune.icns")
         resources.exclude("native/windows-x86_64/**")
-        resources.exclude("native/WindowsSmtcBridge.*")
         resources.exclude("native/*.dll")
         resources.exclude("native/*.dylib")
         if (isArm64) {
@@ -688,7 +717,6 @@ sourceSets.main {
         resources.exclude("icons/kittytune.ico")
         resources.exclude("native/windows-x86_64/**")
         resources.exclude("native/linux-x86_64/**")
-        resources.exclude("native/WindowsSmtcBridge.*")
         resources.exclude("native/*.dll")
         resources.exclude("native/*.so")
     }
@@ -697,11 +725,10 @@ sourceSets.main {
 tasks.named<ProcessResources>("processResources") {
     dependsOn(compileNativeDSP)
     dependsOn(compileNativeWidevine)
-    if (desktopIsWindows) dependsOn(compileWindowsSmtcBridge)
     if (desktopIsWindows) dependsOn(compileCdmNativeHost)
     from(layout.buildDirectory.dir("generated/native-resources")) {
         if (desktopIsWindows) {
-            include("native/*.dll", "native/WindowsSmtcBridge.exe", "native/widevinelinux/ktcdm.exe")
+            include("native/*.dll", "native/widevinelinux/ktcdm.exe")
         } else if (System.getProperty("os.name").lowercase().contains("mac")) {
             include("native/*.dylib")
         } else {
@@ -913,8 +940,25 @@ val enableSegmentHeap = tasks.register<EnableSegmentHeapTask>("enableSegmentHeap
     mustRunAfter(stripForeignNativesDistributable, stripForeignNativesDistributableMain)
 }
 
-tasks.matching { it.name in listOf("createDistributable", "createReleaseDistributable") }.configureEach {
-    if (desktopIsWindows) finalizedBy(enableSegmentHeap)
+tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>().configureEach {
+    if (desktopIsWindows && name in listOf("createDistributable", "createReleaseDistributable")) {
+        finalizedBy(enableSegmentHeap)
+        val packagedVersion = project.version.toString()
+        inputs.property("readableVersion", packagedVersion)
+        doLast {
+            val appImage = destinationDir.get().asFile.resolve("KittyTune")
+            appImage.resolve("version.txt").writeText("$packagedVersion\n", Charsets.UTF_8)
+        }
+    }
+}
+
+tasks.withType<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>().configureEach {
+    if (desktopIsWindows && name in listOf("packageMsi", "packageReleaseMsi")) {
+        val imageName = if (name == "packageReleaseMsi") "createReleaseDistributable" else "createDistributable"
+        val image = tasks.named<org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask>(imageName)
+        dependsOn(image)
+        appImage.set(image.flatMap { it.destinationDir.dir("KittyTune") })
+    }
 }
 
 tasks.matching { it.name == "zipWindowsPortable" || (it.name.startsWith("package") && it.name.endsWith("Msi")) }.configureEach {
@@ -978,30 +1022,28 @@ tasks.register<JavaExec>("runProtectedTracksDemo") {
 tasks.register<Test>("headlessTest") {
     description = "Runs deterministic desktop regressions without windows or audio output."
     group = "verification"
+    // Both suites can render previews to build/previews.
+    mustRunAfter(tasks.named("test"))
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath
     systemProperty("java.awt.headless", "true")
-    val profile = layout.buildDirectory.dir("test-profile").get().asFile
-    systemProperty("user.home", File(profile, "home").absolutePath)
-    environment("APPDATA", File(profile, "roaming").absolutePath)
-    environment("LOCALAPPDATA", File(profile, "local").absolutePath)
-    systemProperty("java.io.tmpdir", File(profile, "tmp").absolutePath)
-    doFirst { listOf("home", "roaming", "local", "tmp").forEach { File(profile, it).mkdirs() } }
     maxHeapSize = "768m"
     maxParallelForks = 1
     filter {
-        listOf("SignedUrlTest", "SidebarNavLayoutTest", "QueuePlayedMarkingTest",
+        listOf("*NativeDemucsPlatformTest", "*ConfiguredDemucsTest", "*KaraokeOnnxFallbackTest", "*LinuxUpdateAssetsTest", "*AmbientPcmTest", "*StreamingAmbientPlaybackTest", "*RainPlayerTest", "TimeStretcherTest", "SignedUrlTest", "SidebarNavLayoutTest", "QueuePlayedMarkingTest",
             "PlayerRemainingTimeTest", "PlaylistTotalDurationTest", "SettingsSearchTest",
-            "VolumeCurveTest", "TrackTrimTest", "TrimTimeParseTest", "SyncMergeTest", "DownloadJobsTest", "DownloadFilesTest", "LyricsMergePerformanceTest", "*LyricsMatcherTest",
+            "VolumeCurveTest", "TrackTrimTest", "TrimTimeParseTest", "SyncMergeTest", "SyncListeningStatsTest", "ListeningReportTest", "DownloadJobsTest", "DownloadFilesTest", "LyricsMergePerformanceTest", "*LyricsMatcherTest",
             "WindowBoundsRestorationTest", "TextFieldShortcutGuardTest", "PaletteCacheTest", "PeakLimiterTest", "*FadingEdgeRenderTest",
-            "WindowsNativeDspTest", "AudioLineCloserTest", "PlaybackDrmSessionTest", "*HlsRetirementTest", "*SoundCloudDrmPipelineTest", "DesktopRenderTest", "DesktopDensityTest",
+            "*WindowsUpdateTest", "WindowsNativeDspTest", "AudioLineCloserTest", "PlaybackDrmSessionTest", "*HlsRetirementTest", "*SoundCloudDrmPipelineTest", "DesktopRenderTest", "DesktopDensityTest",
             "ConnectNetworkStateTest", "ConnectRefactorTest", "SyncPlaybackTest", "ConnectWireTest",
             "ConnectSocketListenerTest", "ConnectHandoffTest", "ConnectLanServerTest", "ConnectRenderTest", "LocalizationParityTest",
+            "*DiscordPresenceTest", "TogetherDiscordPartyTest", "*TogetherReactionsTest", "*TogetherReactionPresentationTest",
+            "*AudioFxPresetTest",
             "PlayerButtonRowsTest", "PlayheadClockTest", "WheelSeekTest", "PlayingBarsTest", "*WslSidecarSetupTest", "*WslUninstallRenderTest", "*ProtectedTracksNoticeTest", "*ProtectedTracksCardsRenderTest", "*MixQueuePlannerTest", "*MixRenderTest", "*AudioPathRenderTest", "*LyricsSweepRenderTest", "*ShareCardTest",
             "OnnxNativeLoadTest", "ToolWindowStyleRaiseToFrontTest", "*SoundCloudOAuthTest", "ClearStreamFilesTest", "ThemePersistenceTest", "SetupOnboardingTest",
             "*WindowsProtectedPlaybackTest", "*WindowsProtectedMediaTest",
             "Issue93BugfixesTest.testWindowsUpdaterScriptConstruction*", "InstallerProcessTest", "*ChromeCdmArchiveTest", "KittyTuneProcessesTest", "*SidecarLockOrderTest",
-            "*HlsOpeningTest", "*WindowsHeadphoneDetectionTest"
+            "*HlsOpeningTest", "*WindowsHeadphoneDetectionTest", "*LazyAudioEngineTest", "*LocalMediaScanIndexTest", "PerformanceSettingsTest", "GraphicsDevicesTest", "PerformanceGraphicsRenderTest"
         ).forEach(::includeTestsMatching)
     }
 }
@@ -1026,4 +1068,20 @@ tasks.register<JavaExec>("connectBenchmark") {
     classpath = sourceSets.test.get().runtimeClasspath
     mainClass.set("ConnectBenchmark")
     systemProperty("java.awt.headless", "true")
+}
+
+tasks.register<JavaExec>("runTogetherInterop") {
+    description = "Runs a Together MQTT peer with --args=\"host CODE\" or --args=\"listener CODE\"."
+    group = "verification"
+    dependsOn("testClasses")
+    classpath = sourceSets.test.get().runtimeClasspath
+    mainClass.set("com.alananasss.kittytune.data.together.TogetherInteropKt")
+    providers.gradleProperty("togetherTestBroker").orNull?.let {
+        systemProperty("kittytune.together.testBroker", it)
+    }
+    doFirst {
+        val profile = Files.createTempDirectory("kittytune-together-").toFile()
+        environment("APPDATA", profile)
+        environment("LOCALAPPDATA", profile)
+    }
 }

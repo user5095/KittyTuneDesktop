@@ -163,7 +163,7 @@ fun ExpandedQueueScreen(
                     state = reorderableState,
                     key = itemKey
                 ) { isDragging ->
-                    val isCurrent = index == viewModel.currentQueueIndex
+                    val isCurrent = index == viewModel.uiCurrentQueueIndex
                     val shouldDarken = viewModel.uiRepeatMode == RepeatMode.ONE && !isCurrent
                     val itemAlpha by animateFloatAsState(
                         targetValue = if (shouldDarken) 0.3f else 1.0f,
@@ -219,7 +219,7 @@ fun ExpandedQueueScreen(
                                     .alpha(itemAlpha)
                             ) {
                                 Text(
-                                    text = track.title
+                                    text = track.displayTitle
                                         ?: str("generic_title"),
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
@@ -232,7 +232,7 @@ fun ExpandedQueueScreen(
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     ArtistLinkText(
                                         track = track,
-                                        onArtistClick = { viewModel.navigateToTrackArtist(it) },
+                                        onArtistClick = viewModel::navigateToTrackArtist,
                                         modifier = Modifier.weight(1f, fill = false)
                                     )
                                     if (track.user?.verified == true) {
@@ -283,11 +283,10 @@ private fun SwipeToDeleteItem(
 
     val progress = (-offsetX.value / dismissThresholdPx).coerceIn(0f, 1f)
 
-    val bgColor by animateColorAsState(
-        targetValue = if (progress > 0f)
-            MaterialTheme.colorScheme.errorContainer.copy(alpha = progress.coerceIn(0.1f, 1f))
-        else
-            Color.Transparent,
+    val bgColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = progress > 0f,
+        selectedColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = progress.coerceIn(0.1f, 1f)),
+        unselectedColor = Color.Transparent,
         label = "swipe_bg"
     )
     val iconAlpha by animateFloatAsState(

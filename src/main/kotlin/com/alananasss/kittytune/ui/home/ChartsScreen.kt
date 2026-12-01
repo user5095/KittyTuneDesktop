@@ -1,35 +1,18 @@
 package com.alananasss.kittytune.ui.home
 
-import androidx.compose.material3.IconButtonDefaults
-
-import androidx.compose.material3.ButtonDefaults
-
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import com.alananasss.kittytune.ui.common.ScrollableLazyColumn as LazyColumn
-import com.alananasss.kittytune.ui.common.horizontalMouseSwipe
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Radio
-import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.*
-import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,29 +20,22 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
-import com.alananasss.kittytune.core.AppInstance
-import com.alananasss.kittytune.core.BackHandler
-import com.alananasss.kittytune.core.Toaster
 import com.alananasss.kittytune.core.str
-import com.alananasss.kittytune.data.ChartsData
-import com.alananasss.kittytune.domain.User
-import com.alananasss.kittytune.ui.common.SquareCardShimmer
-import com.alananasss.kittytune.ui.common.ShimmerBox
+import com.alananasss.kittytune.data.SessionManager
+import com.alananasss.kittytune.domain.Track
+import com.alananasss.kittytune.ui.common.ScrollableLazyColumn as LazyColumn
+import com.alananasss.kittytune.ui.common.TrackArtistClick
 import com.alananasss.kittytune.ui.common.rememberFilteredTracks
 import com.alananasss.kittytune.ui.player.ArtworkPalette
 import com.alananasss.kittytune.ui.player.PlaybackContext
 import com.alananasss.kittytune.ui.player.PlayerViewModel
 import com.alananasss.kittytune.ui.profile.ArtistAvatar
-import java.awt.datatransfer.StringSelection
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -84,90 +60,194 @@ fun rememberDominantColor(url: String?, defaultColor: Color = MaterialTheme.colo
 }
 
 @Composable
-fun ChartsScreen(
-    onBackClick: () -> Unit,
-    onPlaylistClick: (Long) -> Unit,
-    onNavigate: (String) -> Unit,
-    playerViewModel: PlayerViewModel,
-    viewModel: ChartsViewModel = viewModel { ChartsViewModel(AppInstance.application) }
-) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+internal fun rememberVisibleChartEntries(viewModel: ChartsViewModel): List<ChartEntry> {
+    val clientReady by SessionManager.isClientIdValid.collectAsState()
+    LaunchedEffect(viewModel, clientReady) { viewModel.ensureChartLoaded() }
 
-    // Hide blocked tracks/artists (issue #41); playback uses this same visible
-    // list so the start index stays aligned with what is rendered.
-    val visibleTracks = rememberFilteredTracks(viewModel.chartEntries.map { it.track })
-    val chartEntries = remember(viewModel.chartEntries, visibleTracks) {
+    val entries = viewModel.chartEntries
+    val allTracks = remember(entries) { entries.map(ChartEntry::track) }
+    val visibleTracks = rememberFilteredTracks(allTracks)
+    return remember(entries, visibleTracks) {
         val visibleIds = visibleTracks.map { it.id }.toSet()
-        viewModel.chartEntries.filter { it.track.id in visibleIds }
+        entries.filter { it.track.id in visibleIds }
     }
+}
 
-    Scaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        topBar = {
-            LargeTopAppBar(
-                title = {
-                    Text(
-                        str("home_charts"),
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = (-0.5).sp
-                    )
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
-                ),
-                scrollBehavior = scrollBehavior
+@Composable
+internal fun ChartsScreen(
+    viewModel: ChartsViewModel,
+    playerViewModel: PlayerViewModel,
+) {
+    val entries = rememberVisibleChartEntries(viewModel)
+    val tracks = remember(entries) { entries.map(ChartEntry::track) }
+    ChartsContent(
+        kind = viewModel.chartKind,
+        genre = viewModel.chartGenre,
+        country = viewModel.chartCountry,
+        entries = entries,
+        isLoading = viewModel.isChartLoading,
+        currentTrack = playerViewModel.uiCurrentTrack,
+        isPlaying = playerViewModel.isPlaying,
+        onKindChange = { viewModel.loadChart(it, viewModel.chartGenre) },
+        onGenreChange = { viewModel.loadChart(viewModel.chartKind, it) },
+        onCountryChange = viewModel::selectChartCountry,
+        onRetry = { viewModel.loadChart(viewModel.chartKind, viewModel.chartGenre) },
+        onPlayFrom = { index ->
+            playerViewModel.playPlaylist(
+                tracks = tracks,
+                startIndex = index,
+                context = PlaybackContext(displayText = str(viewModel.chartKind.labelKey()), navigationId = "charts"),
             )
         },
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier.padding(innerPadding),
-            contentPadding = PaddingValues(bottom = 24.dp)
-        ) {
-            // ── The song chart ──
-            // First, because it is what someone opening "Charts" came for: songs in order. The
-            // country playlists below it are the older, per-country cut of the same idea.
-            item {
+        onArtistClick = playerViewModel::navigateToTrackArtist,
+        onOptionClick = { track -> playerViewModel.showTrackOptions(track) },
+    )
+}
+
+@Composable
+internal fun ChartsContent(
+    kind: ChartKind,
+    genre: ChartGenre,
+    country: ChartCountry,
+    entries: List<ChartEntry>,
+    isLoading: Boolean,
+    currentTrack: Track?,
+    onKindChange: (ChartKind) -> Unit,
+    onGenreChange: (ChartGenre) -> Unit,
+    onCountryChange: (ChartCountry) -> Unit,
+    onRetry: () -> Unit,
+    onPlayFrom: (Int) -> Unit,
+    onArtistClick: TrackArtistClick,
+    isPlaying: Boolean = false,
+    onOptionClick: ((Track) -> Unit)? = null,
+) {
+    val listState = rememberLazyListState()
+    LaunchedEffect(kind, genre, country) { listState.scrollToItem(0) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val twoColumns = maxWidth >= 1140.dp
+        val columnWidth = if (twoColumns) (maxWidth - 60.dp) / 2 else maxWidth.coerceAtMost(920.dp)
+        val showRowMetadata = columnWidth >= 560.dp
+        val contentWidth = if (maxWidth >= 1020.dp) Modifier.fillMaxWidth() else Modifier.widthIn(max = 920.dp).fillMaxWidth()
+        Column(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(contentWidth.heightIn(min = 56.dp), contentAlignment = Alignment.CenterStart) {
+                    Text(
+                        text = str("home_charts"),
+                        style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 SongChart(
-                    kind = viewModel.chartKind,
-                    genre = viewModel.chartGenre,
+                    kind = kind,
+                    genre = genre,
                     genres = ChartsViewModel.chartGenres,
-                    onKindChange = { viewModel.loadChart(it, viewModel.chartGenre) },
-                    onGenreChange = { viewModel.loadChart(viewModel.chartKind, it) },
-                    country = viewModel.chartCountry,
-                    onCountryChange = { viewModel.selectChartCountry(it) },
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                    onKindChange = onKindChange,
+                    onGenreChange = onGenreChange,
+                    country = country,
+                    onCountryChange = onCountryChange,
+                    modifier = contentWidth.padding(bottom = 12.dp),
+                    trailingFallback = if (entries.isNotEmpty()) {
+                        {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                            ) {
+                                Text(
+                                    text = str("playlist_num_tracks", entries.size),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                )
+                            }
+                        }
+                    } else null,
                 )
             }
-
-            if (viewModel.isChartLoading && chartEntries.isEmpty()) {
-                items(6) {
-                    Box(Modifier.fillMaxWidth().height(72.dp)) { ShimmerBox(Modifier.fillMaxWidth().height(64.dp)) }
-                }
-            } else if (chartEntries.isNotEmpty()) {
-                items(chartEntries.size) { index ->
-                    val entry = chartEntries[index]
-                    ChartTrackRow(
-                        track = entry.track,
-                        rank = entry.rank,
-                        currentlyPlayingTrack = playerViewModel.uiCurrentTrack,
-                        onClick = {
-                            // A chart is a queue: pressing a song plays the chart from there, so the
-                            // songs either side of it are what comes next.
-                            playerViewModel.playPlaylist(
-                                tracks = chartEntries.map { it.track },
-                                startIndex = index,
-                                context = PlaybackContext(
-                                    displayText = str(
-                                        viewModel.chartKind.labelKey()
-                                    ),
-                                    navigationId = "charts",
-                                ),
-                            )
-                        },
-                        onArtistClick = { playerViewModel.navigateToTrackArtist(it) },
-                    )
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                state = listState,
+                contentPadding = PaddingValues(start = 24.dp, top = 4.dp, end = 24.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                when {
+                    isLoading -> item {
+                        if (twoColumns) {
+                            Row(contentWidth, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                ChartLoadingRows(Modifier.weight(1f))
+                                ChartLoadingRows(Modifier.weight(1f))
+                            }
+                        } else {
+                            ChartLoadingRows(contentWidth)
+                        }
+                    }
+                    entries.isEmpty() -> item { EmptyChart(onRetry, contentWidth) }
+                    twoColumns && entries.size > 6 -> {
+                        val split = (entries.size + 1) / 2
+                        val rightCount = entries.size - split
+                        items(count = split, key = { entries[it].rank }) { rowIdx ->
+                            val leftEntry = entries[rowIdx]
+                            val rightIndex = rowIdx + split
+                            val rightEntry = entries.getOrNull(rightIndex)
+                            Row(
+                                modifier = contentWidth,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                ChartTrackRow(
+                                    track = leftEntry.track,
+                                    rank = leftEntry.rank,
+                                    currentlyPlayingTrack = currentTrack,
+                                    onClick = { onPlayFrom(rowIdx) },
+                                    index = rowIdx,
+                                    totalCount = split,
+                                    isPlaying = isPlaying,
+                                    showExtraMetadata = showRowMetadata,
+                                    onOptionClick = onOptionClick?.let { cb -> { cb(leftEntry.track) } },
+                                    onArtistClick = onArtistClick,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (rightEntry != null) {
+                                    ChartTrackRow(
+                                        track = rightEntry.track,
+                                        rank = rightEntry.rank,
+                                        currentlyPlayingTrack = currentTrack,
+                                        onClick = { onPlayFrom(rightIndex) },
+                                        index = rowIdx,
+                                        totalCount = rightCount,
+                                        isPlaying = isPlaying,
+                                        showExtraMetadata = showRowMetadata,
+                                        onOptionClick = onOptionClick?.let { cb -> { cb(rightEntry.track) } },
+                                        onArtistClick = onArtistClick,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                } else {
+                                    Spacer(Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                    else -> items(count = entries.size, key = { entries[it].rank }) { index ->
+                        val entry = entries[index]
+                        ChartTrackRow(
+                            track = entry.track,
+                            rank = entry.rank,
+                            currentlyPlayingTrack = currentTrack,
+                            onClick = { onPlayFrom(index) },
+                            index = index,
+                            totalCount = entries.size,
+                            isPlaying = isPlaying,
+                            showExtraMetadata = showRowMetadata,
+                            onOptionClick = onOptionClick?.let { cb -> { cb(entry.track) } },
+                            onArtistClick = onArtistClick,
+                            modifier = contentWidth,
+                        )
+                    }
                 }
             }
         }
@@ -266,17 +346,23 @@ private fun ChartsCountryCard(
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
-    val backgroundColor by animateColorAsState(
-        targetValue = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceContainer,
-        label = "bgColor"
+    val backgroundColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isSelected,
+        selectedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f),
+        unselectedColor = MaterialTheme.colorScheme.surfaceContainer,
+        label = "bgColor",
     )
-    val contentColor by animateColorAsState(
-        targetValue = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-        label = "textColor"
+    val contentColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isSelected,
+        selectedColor = MaterialTheme.colorScheme.primary,
+        unselectedColor = MaterialTheme.colorScheme.onSurface,
+        label = "textColor",
     )
-    val borderColor by animateColorAsState(
-        targetValue = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
-        label = "borderColor"
+    val borderColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isSelected,
+        selectedColor = MaterialTheme.colorScheme.primary,
+        unselectedColor = Color.Transparent,
+        label = "borderColor",
     )
 
     Surface(

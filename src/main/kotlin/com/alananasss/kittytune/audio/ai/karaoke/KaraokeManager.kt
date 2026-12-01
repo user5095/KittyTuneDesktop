@@ -10,6 +10,7 @@ import com.alananasss.kittytune.data.local.KaraokeEngineMode
 import com.alananasss.kittytune.data.local.PlayerPreferences
 import com.alananasss.kittytune.audio.HlsStreamAdapter
 import com.alananasss.kittytune.data.cache.AudioCache
+import com.alananasss.kittytune.data.matchesPlayback
 import com.alananasss.kittytune.data.DownloadManager
 import com.alananasss.kittytune.domain.Track
 import com.alananasss.kittytune.utils.Logger
@@ -283,13 +284,8 @@ object KaraokeManager {
     }
 
     fun getBinaryDownloadUrl(): String? {
-        val os = System.getProperty("os.name", "").lowercase()
-        val isWindows = os.contains("win")
-        val isMac = os.contains("mac")
-        return when {
-            isWindows -> "https://github.com/nikhilunni/demucs-rs/releases/download/v0.3.4/demucs-x86_64-pc-windows-msvc.zip"
-            isMac -> "https://github.com/nikhilunni/demucs-rs/releases/download/v0.3.4/demucs-aarch64-apple-darwin.tar.gz"
-            else -> "https://github.com/nikhilunni/demucs-rs/releases/download/v0.3.4/demucs-x86_64-unknown-linux-gnu.tar.gz"
+        return nativeDemucsPlatform(System.getProperty("os.name", ""), System.getProperty("os.arch", ""))?.let {
+            "https://github.com/nikhilunni/demucs-rs/releases/download/v0.3.4/${it.archive}"
         }
     }
 
@@ -368,15 +364,12 @@ object KaraokeManager {
      * Extracts and returns the native demucs executable bundled with KittyTune.
      */
     fun getNativeDemucsBinary(): File? {
-        val os = System.getProperty("os.name", "").lowercase()
-        val isWindows = os.contains("win")
-        val isMac = os.contains("mac")
-        val binName = if (isWindows) "demucs.exe" else "demucs"
-        val resourceSubdir = when {
-            isWindows -> "windows-x86_64"
-            isMac -> "macos-aarch64"
-            else -> "linux-x86_64"
+        System.getenv("KITTYTUNE_DEMUCS")?.takeIf { it.isNotBlank() }?.let {
+            return configuredDemucsBinary(it)
         }
+        val platform = nativeDemucsPlatform(System.getProperty("os.name", ""), System.getProperty("os.arch", "")) ?: return null
+        val binName = platform.executable
+        val resourceSubdir = platform.resourceSubdir
         val resourcePath = "/native/$resourceSubdir/$binName"
 
         val binDir = File(AppDirs.dataDir, "bin")
@@ -469,6 +462,12 @@ object KaraokeManager {
      */
     fun startModelDownload() {
         if (_downloadState.value is ModelDownloadState.Downloading || isModelReady()) return
+        if (getBinaryDownloadUrl() == null && getNativeDemucsBinary() == null) {
+            _downloadState.value = ModelDownloadState.Error(
+                "Native separation is unavailable for this platform. Import a compatible ONNX model in Karaoke settings."
+            )
+            return
+        }
 
         downloadJob?.cancel()
         downloadJob = scope.launch(Dispatchers.IO) {
@@ -1166,8 +1165,8 @@ object KaraokeManager {
             var hlsAdapter: HlsStreamAdapter? = null
             try {
                 // 1. Prioritize local cached or downloaded file first (offline, instantaneous, zero network failures)
-                val localFile = AudioCache.lookup(trackId)
-                    ?: DownloadManager.getLocalTrack(trackId)?.localAudioPath?.let { File(it) }?.takeIf { it.exists() }
+                val localFile = AudioCache.lookup(track)
+                    ?: DownloadManager.getLocalTrack(trackId)?.takeIf { it.matchesPlayback(track) }?.localAudioPath?.let { File(it) }?.takeIf { it.exists() }
                     ?: (if (audioSourceUrl.startsWith("file:") || File(audioSourceUrl).exists()) {
                         File(audioSourceUrl.removePrefix("file://"))
                     } else null)
@@ -1295,7 +1294,7 @@ object KaraokeManager {
                 }
 
                 if (!processedWithDemucs) {
-                    val separatedPcm = processSeparationWithOnnx(fullPcm, trackId) { inferProgress, chunkDetail ->
+                    val separatedPcm = processSeparationWithOnnx(fullPcm, trackId, forceCpu = shouldRunDemucs) { inferProgress, chunkDetail ->
                         val overallProgress = 0.26f + (inferProgress * 0.69f)
                         updateProgress(overallProgress, chunkDetail ?: str("karaoke_separating_neural_cpu"))
                     }
@@ -1570,20 +1569,20 @@ object KaraokeManager {
     private suspend fun processSeparationWithOnnx(
         inputStereoPcm: FloatArray,
         trackId: Long,
+        forceCpu: Boolean,
         onProgress: (Float, String?) -> Unit
     ): Pair<FloatArray, FloatArray> {
-        val totalFrames = inputStereoPcm.size / 2
-        val outputInstrumental = FloatArray(inputStereoPcm.size)
-        val outputVocals = FloatArray(inputStereoPcm.size)
-
-        val modelFile = getModelFile()
         val prefs = PlayerPreferences()
-        val useGpu = prefs.karaokeGpuAccelerationEnabled
-        val selectedGpuId = prefs.karaokeSelectedGpuId
+        val request = onnxSeparationRequest(
+            getOnnxModelFile(), forceCpu, prefs.karaokeGpuAccelerationEnabled, prefs.karaokeSelectedGpuId
+        )
 
         OnnxHelper.ensureNativeLibrariesLoaded()
         val env = OnnxHelper.getOrInitEnvironment()
-        val session = getOrCreateSession(env, modelFile, useGpu, selectedGpuId)
+        val session = getOrCreateSession(env, request.model, request.useGpu, request.selectedGpuId)
+        val totalFrames = inputStereoPcm.size / 2
+        val outputInstrumental = FloatArray(inputStereoPcm.size)
+        val outputVocals = FloatArray(inputStereoPcm.size)
         val originalPriority = Thread.currentThread().priority
         Thread.currentThread().priority = Thread.MIN_PRIORITY
 

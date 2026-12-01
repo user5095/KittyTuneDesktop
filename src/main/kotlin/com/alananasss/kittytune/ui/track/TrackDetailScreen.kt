@@ -8,6 +8,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.PointerMatcher
+import androidx.compose.foundation.onClick
+import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import com.alananasss.kittytune.ui.common.ScrollableLazyColumn as LazyColumn
@@ -86,8 +89,10 @@ fun TrackDetailScreen(
             TopAppBar(
                 title = { Text(str("detail_track_title"), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
-                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = onBackClick) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = str("btn_back"))
+                    if (!com.alananasss.kittytune.ui.common.LocalMainNavigationVisible.current) {
+                        IconButton(shapes = IconButtonDefaults.shapes(), onClick = onBackClick) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = str("btn_back"))
+                        }
                     }
                 }
             )
@@ -396,7 +401,7 @@ fun TrackList(
                     downloadProgress = progress ?: 0,
                     onClick = { playerViewModel.playPlaylist(visibleTracks, index) },
                     onOptionClick = { playerViewModel.showTrackOptions(track) },
-                    onArtistClick = { playerViewModel.navigateToTrackArtist(it) }
+                    onArtistClick = playerViewModel::navigateToTrackArtist
                 )
             }
             if (isLoadingMore) {
@@ -413,8 +418,14 @@ fun TrackList(
 
 /** The track as the head of its page: cover over a blur of itself, the title, the artist and its numbers. */
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun TrackDetailHeader(track: Track, playerViewModel: PlayerViewModel) {
-    Box(Modifier.fillMaxWidth().height(220.dp)) {
+    Box(
+        Modifier.fillMaxWidth().height(220.dp).onClick(
+            matcher = PointerMatcher.mouse(PointerButton.Secondary),
+            onClick = { playerViewModel.showTrackOptions(track) },
+        ),
+    ) {
         AsyncImage(
             model = track.fullResArtwork,
             contentDescription = null,
@@ -439,7 +450,7 @@ private fun TrackDetailHeader(track: Track, playerViewModel: PlayerViewModel) {
             Spacer(Modifier.width(20.dp))
             Column {
                 Text(
-                    track.title ?: "",
+                    track.displayTitle.orEmpty(),
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
                     maxLines = 2,
@@ -448,7 +459,7 @@ private fun TrackDetailHeader(track: Track, playerViewModel: PlayerViewModel) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     ArtistLinkText(
                         track = track,
-                        onArtistClick = { playerViewModel.navigateToTrackArtist(it) },
+                        onArtistClick = playerViewModel::navigateToTrackArtist,
                         text = track.displayArtist.ifBlank { track.user?.username ?: "" }
                     )
                     if (track.user?.verified == true) {
@@ -488,8 +499,11 @@ private fun DetailTabs(selected: Int, tabs: List<DetailTab>, onSelect: (Int) -> 
     ) {
         tabs.forEachIndexed { index, tab ->
             val isSelected = index == selected
-            val container by androidx.compose.animation.animateColorAsState(
-                if (isSelected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+            val container = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+                selected = isSelected,
+                selectedColor = MaterialTheme.colorScheme.secondaryContainer,
+                unselectedColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                animationSpec = androidx.compose.animation.core.spring(),
                 label = "detailTab",
             )
             Surface(

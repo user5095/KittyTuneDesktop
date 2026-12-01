@@ -5,6 +5,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ButtonDefaults
 import com.alananasss.kittytune.core.str
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -21,24 +22,9 @@ import androidx.compose.material3.*
 import com.alananasss.kittytune.ui.theme.Switch
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.surfaceColorAtElevation
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.compositeOver
-import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -64,13 +50,15 @@ fun getSettingsShape(groupSize: Int, index: Int): Shape {
 }
 
 @Composable
-fun SettingsGroupTitle(title: String) {
+fun SettingsGroupTitle(title: String, modifier: Modifier = Modifier) {
     Text(
         text = title,
         style = MaterialTheme.typography.titleMedium,
         color = MaterialTheme.colorScheme.primary,
         fontWeight = FontWeight.Bold,
-        modifier = Modifier.padding(start = 8.dp, bottom = 12.dp, top = 24.dp)
+        modifier = modifier
+            .padding(start = 8.dp, bottom = 12.dp, top = 24.dp)
+            .animateContentSize(alignment = Alignment.TopStart)
     )
 }
 
@@ -78,7 +66,8 @@ fun SettingsGroupTitle(title: String) {
 fun SettingsGroup(
     title: String? = null,
     items: List<@Composable (Shape) -> Unit>,
-    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp
+    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp,
+    titleHighlightKey: String? = null,
 ) {
     Column(
         modifier = Modifier
@@ -86,7 +75,7 @@ fun SettingsGroup(
             .padding(horizontal = horizontalPadding, vertical = 8.dp)
     ) {
         if (title != null) {
-            SettingsGroupTitle(title)
+            SettingsGroupTitle(title, Modifier.settingHighlight(titleHighlightKey))
         }
 
         Column(
@@ -135,40 +124,7 @@ fun SettingsItem(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
 
-    val isHighlighted = SettingsHighlightManager.isHighlighted(highlightKey)
-    val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    val highlightAlpha = remember { Animatable(0f) }
-    var itemCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-
-    val primaryColor = MaterialTheme.colorScheme.primary
     val baseColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    val highlightOverlay = remember(primaryColor) { primaryColor.copy(alpha = 0.26f) }
-    val highlightedBaseColor = remember(highlightOverlay, baseColor) { highlightOverlay.compositeOver(baseColor) }
-
-    LaunchedEffect(isHighlighted) {
-        if (isHighlighted) {
-            // Short 50ms delay for initial layout pass to settle coordinates
-            delay(50)
-            try {
-                bringIntoViewRequester.bringIntoViewCentered(itemCoordinates)
-            } catch (_: Exception) {}
-
-            highlightAlpha.animateTo(1f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(0f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(1f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(0f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(1f, tween(200, easing = LinearEasing))
-            delay(1200)
-            highlightAlpha.animateTo(0f, tween(500, easing = FastOutSlowInEasing))
-            SettingsHighlightManager.clearHighlight(highlightKey)
-        }
-    }
-
-    val animatedContainerColor = if (highlightAlpha.value > 0f) {
-        lerp(baseColor, highlightedBaseColor, highlightAlpha.value)
-    } else {
-        baseColor
-    }
 
     val onToggleOrClick = {
         if (enabled) {
@@ -190,8 +146,8 @@ fun SettingsItem(
 
     val isClickable = (onClick != null || hasSwitch) && enabled
     val cardColors = CardDefaults.cardColors(
-        containerColor = animatedContainerColor,
-        disabledContainerColor = animatedContainerColor,
+        containerColor = baseColor,
+        disabledContainerColor = baseColor,
         contentColor = MaterialTheme.colorScheme.onSurface,
         disabledContentColor = MaterialTheme.colorScheme.onSurface,
     )
@@ -222,7 +178,9 @@ fun SettingsItem(
                 Spacer(modifier = Modifier.width(16.dp))
             }
 
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f).animateContentSize(alignment = Alignment.TopStart),
+            ) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
@@ -290,8 +248,7 @@ fun SettingsItem(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (enabled) 1f else 0.42f)
-                .bringIntoViewRequester(bringIntoViewRequester)
-                .onGloballyPositioned { itemCoordinates = it },
+                .settingHighlight(highlightKey, shape),
             interactionSource = interactionSource
         ) {
             content()
@@ -303,8 +260,7 @@ fun SettingsItem(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (enabled) 1f else 0.42f)
-                .bringIntoViewRequester(bringIntoViewRequester)
-                .onGloballyPositioned { itemCoordinates = it },
+                .settingHighlight(highlightKey, shape),
         ) {
             content()
         }
@@ -349,7 +305,7 @@ fun SettingsScaffold(
                 }
             },
             navigationIcon = {
-                if (onBackClick != null) {
+                if (onBackClick != null && !LocalMainNavigationVisible.current) {
                     IconButton(shapes = IconButtonDefaults.shapes(), onClick = onBackClick) {
                         Icon(imageVector = Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
                     }
@@ -404,51 +360,17 @@ fun SplitSettingsItem(
 ) {
     val interactionSource = remember { MutableInteractionSource() }
 
-    val isHighlighted = SettingsHighlightManager.isHighlighted(highlightKey)
-    val bringIntoViewRequester = remember { BringIntoViewRequester() }
-    val highlightAlpha = remember { Animatable(0f) }
-    var itemCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-
-    val primaryColor = MaterialTheme.colorScheme.primary
     val baseColor = MaterialTheme.colorScheme.surfaceContainerHigh
-    val highlightOverlay = remember(primaryColor) { primaryColor.copy(alpha = 0.26f) }
-    val highlightedBaseColor = remember(highlightOverlay, baseColor) { highlightOverlay.compositeOver(baseColor) }
-
-    LaunchedEffect(isHighlighted) {
-        if (isHighlighted) {
-            // Short 50ms delay for initial layout pass to settle coordinates
-            delay(50)
-            try {
-                bringIntoViewRequester.bringIntoViewCentered(itemCoordinates)
-            } catch (_: Exception) {}
-
-            highlightAlpha.animateTo(1f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(0f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(1f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(0f, tween(200, easing = LinearEasing))
-            highlightAlpha.animateTo(1f, tween(200, easing = LinearEasing))
-            delay(1200)
-            highlightAlpha.animateTo(0f, tween(500, easing = FastOutSlowInEasing))
-            SettingsHighlightManager.clearHighlight(highlightKey)
-        }
-    }
-
-    val animatedContainerColor = if (highlightAlpha.value > 0f) {
-        lerp(baseColor, highlightedBaseColor, highlightAlpha.value)
-    } else {
-        baseColor
-    }
 
     Card(
         onClick = { if (enabled) onClick() },
         enabled = enabled,
-        colors = CardDefaults.cardColors(containerColor = animatedContainerColor),
+        colors = CardDefaults.cardColors(containerColor = baseColor),
         shape = shape,
         modifier = Modifier
             .fillMaxWidth()
             .alpha(if (enabled) 1f else 0.42f)
-            .bringIntoViewRequester(bringIntoViewRequester)
-            .onGloballyPositioned { itemCoordinates = it }
+            .settingHighlight(highlightKey, shape)
     ) {
         Row(
             modifier = Modifier
@@ -567,21 +489,25 @@ fun SettingsSwitch(
     onCheckedChange: ((Boolean) -> Unit)?,
     interactionSource: MutableInteractionSource? = null,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    colors: SwitchColors? = null,
+    checkedIconTint: Color = MaterialTheme.colorScheme.primary,
 ) {
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
         enabled = enabled,
         interactionSource = interactionSource,
+        modifier = modifier,
         thumbContent = {
             Icon(
                 imageVector = if (checked) Icons.Rounded.Check else Icons.Rounded.Close,
                 contentDescription = null,
                 modifier = Modifier.size(SwitchDefaults.IconSize),
-                tint = if (checked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHighest,
+                tint = if (checked) checkedIconTint else MaterialTheme.colorScheme.surfaceContainerHighest,
             )
         },
-        colors = SwitchDefaults.colors(
+        colors = colors ?: SwitchDefaults.colors(
             checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
             checkedTrackColor = MaterialTheme.colorScheme.primary,
             uncheckedThumbColor = MaterialTheme.colorScheme.outline,

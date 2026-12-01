@@ -2,6 +2,10 @@
 , stdenv
 , fetchurl
 , dpkg
+, callPackage
+, curl
+, xdg-utils
+, desktop-file-utils
 , autoPatchelfHook
 , makeWrapper
 , alsa-lib
@@ -26,20 +30,21 @@
 
 let
   pname = "kitty-tune";
-  version = "1.4.9";
+  version = "1.8.0";
 
   sources = {
     x86_64-linux = {
       arch = "amd64";
-      hash = "sha256-lH5tMPDXEvnjYwiky+F809p/tkAxdI3iPinoWif9c/w=";
+      hash = "sha256-FxNMJKWutoo0WgQlIrKFiM6FqT05cGcd/9GrUzq7aT4=";
     };
     aarch64-linux = {
       arch = "arm64";
-      hash = "sha256-soFX6+VYx/OL3AADdYQsLyQxEoP1KAjbsbh3rOohptk=";
+      hash = "sha256-vskjRadheJFO0wHXlDgsZ2xhykafKe8FjorYAPMJ4R8=";
     };
   };
 
   currentSystem = stdenv.hostPlatform.system;
+  nativeDemucs = if currentSystem == "x86_64-linux" then callPackage ./demucs.nix { } else null;
   currentSource = sources.${currentSystem} or (throw "Unsupported system for kitty-tune: ${currentSystem}");
 
   runtimeLibs = [
@@ -74,6 +79,7 @@ let
 
 in stdenv.mkDerivation rec {
   inherit pname version;
+  passthru.nativeDemucs = nativeDemucs;
 
   src = fetchurl {
     url = "https://github.com/alan7383/KittyTuneDesktop/releases/download/v${version}/kitty-tune_${version}_${currentSource.arch}.deb";
@@ -131,10 +137,15 @@ Icon=kittytune
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Player;Music;
-MimeType=audio/mpeg;audio/flac;audio/mp4;audio/aac;audio/ogg;audio/opus;audio/wav;audio/x-ms-wma;
+MimeType=audio/mpeg;audio/flac;audio/mp4;audio/aac;audio/ogg;audio/opus;audio/wav;audio/x-ms-wma;x-scheme-handler/kittytune;
 Keywords=music;player;soundcloud;streaming;lyrics;lossless;karaoke;
 StartupWMClass=kittytune
 EOF
+
+    mkdir -p "$out/libexec"
+    substitute ${./audio-env.sh} "$out/libexec/kittytune-audio-env.sh" \
+      --subst-var-by alsaPlugins "${alsa-plugins}/lib/alsa-lib" \
+      --subst-var-by alsaConfig "$out/etc/asound.conf"
 
     # Default ALSA configuration fallback for environments without physical ALSA soundcards (e.g. WSL2 / WSLg)
     mkdir -p "$out/etc"
@@ -150,11 +161,12 @@ EOF
     # Create binary wrapper with full dynamic library paths (Skiko, ALSA, GTK, X11, Wayland, PulseAudio)
     mkdir -p "$out/bin"
     makeWrapper "$out/opt/kitty-tune/bin/KittyTune" "$out/bin/kitty-tune" \
+      ${lib.optionalString (nativeDemucs != null) ''--set-default KITTYTUNE_DEMUCS "${nativeDemucs}/bin/demucs"''} \
+      --prefix PATH : "${lib.makeBinPath [ curl xdg-utils desktop-file-utils ]}" \
+      --set KITTYTUNE_CURL "${curl}/bin/curl" \
       --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath runtimeLibs}" \
       --prefix XDG_DATA_DIRS : "${gtk3}/share/gsettings-schemas/${gtk3.name}:$XDG_DATA_DIRS" \
-      --prefix ALSA_PLUGIN_DIR : "${alsa-plugins}/lib/alsa-lib" \
-      --run 'if [ -e /mnt/wslg/PulseServer ] && [ -z "$PULSE_SERVER" ]; then export PULSE_SERVER=unix:/mnt/wslg/PulseServer; fi' \
-      --run 'if [ ! -f /etc/asound.conf ] && [ ! -f ~/.asoundrc ] && [ -f "'$out'/etc/asound.conf" ]; then export ALSA_CONFIG_PATH="'$out'/etc/asound.conf"; fi' \
+      --run '. "'$out'/libexec/kittytune-audio-env.sh"' \
       --set-default ORT_DISABLE_TELEMETRY "1"
 
     # Alias KittyTune (capitalized) to kitty-tune

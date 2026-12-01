@@ -52,8 +52,8 @@ import com.alananasss.kittytune.data.BlockManager
 import com.alananasss.kittytune.domain.Playlist
 import com.alananasss.kittytune.domain.Track
 import com.alananasss.kittytune.domain.User
+import com.alananasss.kittytune.ui.home.ChartsViewModel
 import com.alananasss.kittytune.ui.home.HomeViewModel
-import com.alananasss.kittytune.core.Strings
 import com.alananasss.kittytune.ui.player.PlayerViewModel
 import java.util.Calendar
 
@@ -70,6 +70,7 @@ import java.util.Calendar
 @Composable
 internal fun HomeFeed(
     vm: HomeViewModel,
+    chartsViewModel: ChartsViewModel,
     playerViewModel: PlayerViewModel,
     navController: NavController,
 ) {
@@ -97,10 +98,6 @@ internal fun HomeFeed(
         history.filter { it.id != "playlist:0" && !it.title.equals("history", ignoreCase = true) }
             .distinctBy { it.id }
     }
-    LaunchedEffect(showHomeCharts) {
-        if (showHomeCharts && vm.chartPreview.isEmpty() && !vm.isChartPreviewLoading) vm.loadChartPreview()
-    }
-
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(top = 8.dp, bottom = 24.dp),
@@ -140,7 +137,11 @@ internal fun HomeFeed(
 
         if (showHomeCharts) {
             item(key = "chart") {
-                com.alananasss.kittytune.ui.home.HomeChartSection(vm, playerViewModel, onOpenCharts = { navController.navigate("charts") })
+                com.alananasss.kittytune.ui.home.HomeChartSection(
+                    viewModel = chartsViewModel,
+                    playerViewModel = playerViewModel,
+                    onOpenCharts = { navController.navigate("charts") },
+                )
             }
         }
 
@@ -149,8 +150,8 @@ internal fun HomeFeed(
             item(key = "clips") { com.alananasss.kittytune.ui.profile.HomeClipsShelf(playerViewModel, homeClips) }
         }
 
-        if (vm.likedArtistUpdates.isNotEmpty()) {
-            item(key = "from_artists") { com.alananasss.kittytune.ui.home.FromYourArtistsSection(vm, playerViewModel) }
+        if (vm.artistReleases.isNotEmpty()) {
+            item(key = "from_artists") { com.alananasss.kittytune.ui.home.FromYourArtistsSection(vm.artistReleases, playerViewModel) }
         }
 
         if (showHomeYourMix) {
@@ -230,11 +231,10 @@ private fun HomeShelfTitle(title: String, subtitle: String? = null) {
 @Composable
 private fun homeGreeting(): String {
     val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-    val lang = Strings.resolvedLanguage
     return when (hour) {
-        in 5..11 -> when (lang) { "fr" -> "Bonjour"; "hu" -> "Jó reggelt"; "ru" -> "Доброе утро"; "de" -> "Guten Morgen"; "vi" -> "Chào buổi sáng"; else -> "Good morning" }
-        in 12..17 -> when (lang) { "fr" -> "Bon après-midi"; "hu" -> "Jó napot"; "ru" -> "Добрый день"; "de" -> "Guten Tag"; "vi" -> "Chào buổi chiều"; else -> "Good afternoon" }
-        else -> when (lang) { "fr" -> "Bonsoir"; "hu" -> "Jó estét"; "ru" -> "Добрый вечер"; "de" -> "Guten Abend"; "vi" -> "Chào buổi tối"; else -> "Good evening" }
+        in 5..11 -> str("home_greeting_morning")
+        in 12..17 -> str("home_greeting_afternoon")
+        else -> str("home_greeting_evening")
     }
 }
 

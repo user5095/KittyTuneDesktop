@@ -21,10 +21,16 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil3.compose.AsyncImage
@@ -36,6 +42,7 @@ import com.alananasss.kittytune.data.stats.ActivityBucket
 import com.alananasss.kittytune.data.stats.ListeningReport
 import com.alananasss.kittytune.data.stats.ReportArtist
 import com.alananasss.kittytune.data.stats.ReportPeriod
+import com.alananasss.kittytune.ui.common.hapticAction
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
@@ -70,7 +77,6 @@ fun ListeningStatsScreen(
     onArtistClick: (ReportArtist) -> Unit,
     onOpenRecap: (String) -> Unit = {},
     onOpenRecaps: () -> Unit = {},
-    onOpenPassport: () -> Unit = {},
 ) {
     // Built through an explicit initializer: the default factory route throws on desktop (issue #33).
     val viewModel: ListeningStatsViewModel = viewModel { ListeningStatsViewModel() }
@@ -122,16 +128,12 @@ fun ListeningStatsScreen(
         ) { shown ->
             val (shownReport, shownStyle) = shown ?: (null to style)
             val recaps: @Composable () -> Unit = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    com.alananasss.kittytune.ui.profile.passport.MusicPassportButton(
-                        onClick = onOpenPassport,
-                    )
-                    com.alananasss.kittytune.ui.profile.recap.RecapCarouselSection(
-                        onOpenRecap = onOpenRecap,
-                        onSeeAll = onOpenRecaps,
-                        modifier = Modifier.padding(bottom = 4.dp),
-                    )
-                }
+                // The Music Passport lives on the profile only; here it pushed the stats down for no reason.
+                com.alananasss.kittytune.ui.profile.recap.RecapCarouselSection(
+                    onOpenRecap = onOpenRecap,
+                    onSeeAll = onOpenRecaps,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
             }
             when {
                 shownReport == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -147,7 +149,7 @@ fun ListeningStatsScreen(
 }
 
 @Composable
-private fun StatsHeader(
+internal fun StatsHeader(
     report: ListeningReport?,
     period: ReportPeriod,
     periodOffset: Int,
@@ -164,6 +166,7 @@ private fun StatsHeader(
     var styleMenu by remember { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
     val isNarrow = maxWidth < 560.dp
+    val combineControls = maxWidth >= 780.dp
     Column(Modifier.fillMaxWidth().padding(start = if (isNarrow) 16.dp else 24.dp, end = if (isNarrow) 8.dp else 16.dp, top = 12.dp, bottom = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -217,110 +220,214 @@ private fun StatsHeader(
             }
         }
         Spacer(Modifier.height(12.dp))
-        com.alananasss.kittytune.ui.common.ExpressiveConnectedButtonGroup(
-            options = ReportPeriod.entries,
-            selectedOption = period,
-            onOptionSelected = onSelect,
-            modifier = Modifier.widthIn(max = 560.dp),
-            fillMaxWidth = true,
-            contentPadding = if (isNarrow) PaddingValues(horizontal = 6.dp) else null,
-            labelProvider = { value ->
-                Text(
-                    str(
-                        when (value) {
-                            ReportPeriod.WEEK -> "listening_stats_period_week_short"
-                            ReportPeriod.MONTH -> "listening_stats_period_month_short"
-                            ReportPeriod.YEAR -> "listening_stats_period_year_short"
-                            ReportPeriod.ALL_TIME -> "listening_stats_period_all"
-                        }
-                    ),
-                    style = if (isNarrow) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            },
-        )
-
-        if (period != ReportPeriod.ALL_TIME) {
-            Spacer(Modifier.height(8.dp))
-            Row(
-                modifier = Modifier
-                    .widthIn(max = 560.dp)
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+        if (combineControls) {
+            Surface(
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                FilledTonalIconButton(
-                    onClick = onPrevious,
-                    enabled = canGoBack,
-                    shapes = IconButtonDefaults.shapes(),
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
-                    ),
-                    modifier = Modifier.size(36.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = str("listening_stats_previous_period"),
-                        modifier = Modifier.size(18.dp)
+                    PeriodSelectorGroup(
+                        period = period,
+                        isNarrow = false,
+                        onSelect = onSelect,
+                        modifier = Modifier.widthIn(min = 380.dp, max = 560.dp),
                     )
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .then(if (periodOffset != 0) Modifier.clickable { onReset() } else Modifier)
-                        .padding(vertical = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    val headline = if (report != null) periodHeadline(period, periodOffset, report) else ""
-                    val subtitle = if (report != null && periodOffset != 0) spanLabel(period, report) else null
-                    Text(
-                        text = headline,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        textAlign = TextAlign.Center
-                    )
-                    if (subtitle != null) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Medium,
-                            textAlign = TextAlign.Center
+                    Spacer(Modifier.weight(1f))
+                    if (period != ReportPeriod.ALL_TIME) {
+                        PeriodNavigatorBar(
+                            report = report,
+                            period = period,
+                            periodOffset = periodOffset,
+                            canGoBack = canGoBack,
+                            canGoForward = canGoForward,
+                            onPrevious = onPrevious,
+                            onNext = onNext,
+                            onReset = onReset,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.widthIn(min = 260.dp, max = 380.dp),
                         )
+                    } else if (report != null) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.DateRange,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = spanLabel(ReportPeriod.ALL_TIME, report),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
-
-                FilledTonalIconButton(
-                    onClick = onNext,
-                    enabled = canGoForward,
-                    shapes = IconButtonDefaults.shapes(),
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,
-                        disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
-                    ),
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = str("listening_stats_next_period"),
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+            }
+        } else {
+            PeriodSelectorGroup(
+                period = period,
+                isNarrow = isNarrow,
+                onSelect = onSelect,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (period != ReportPeriod.ALL_TIME) {
+                Spacer(Modifier.height(8.dp))
+                PeriodNavigatorBar(
+                    report = report,
+                    period = period,
+                    periodOffset = periodOffset,
+                    canGoBack = canGoBack,
+                    canGoForward = canGoForward,
+                    onPrevious = onPrevious,
+                    onNext = onNext,
+                    onReset = onReset,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
     }
+    }
+}
+
+@Composable
+private fun PeriodSelectorGroup(
+    period: ReportPeriod,
+    isNarrow: Boolean,
+    onSelect: (ReportPeriod) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    com.alananasss.kittytune.ui.common.ExpressiveConnectedButtonGroup(
+        options = ReportPeriod.entries,
+        selectedOption = period,
+        onOptionSelected = onSelect,
+        modifier = modifier,
+        fillMaxWidth = true,
+        contentPadding = if (isNarrow) PaddingValues(horizontal = 6.dp) else null,
+        labelProvider = { value ->
+            Text(
+                str(
+                    when (value) {
+                        ReportPeriod.WEEK -> "listening_stats_period_week_short"
+                        ReportPeriod.MONTH -> "listening_stats_period_month_short"
+                        ReportPeriod.YEAR -> "listening_stats_period_year_short"
+                        ReportPeriod.ALL_TIME -> "listening_stats_period_all"
+                    }
+                ),
+                style = if (isNarrow) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                softWrap = false,
+            )
+        },
+    )
+}
+
+@Composable
+private fun PeriodNavigatorBar(
+    report: ListeningReport?,
+    period: ReportPeriod,
+    periodOffset: Int,
+    canGoBack: Boolean,
+    canGoForward: Boolean,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    onReset: () -> Unit,
+    containerColor: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(containerColor)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        FilledTonalIconButton(
+            onClick = onPrevious,
+            enabled = canGoBack,
+            shapes = IconButtonDefaults.shapes(),
+            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
+            ),
+            modifier = Modifier.size(36.dp)
+        ) {
+            Icon(
+                Icons.AutoMirrored.Rounded.ArrowBack,
+                contentDescription = str("listening_stats_previous_period"),
+                modifier = Modifier.size(18.dp)
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(8.dp))
+                .then(if (periodOffset != 0) Modifier.clickable { onReset() } else Modifier)
+                .padding(vertical = 2.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            val headline = if (report != null) periodHeadline(period, periodOffset, report) else ""
+            val subtitle = if (report != null && periodOffset == -1 && period != ReportPeriod.WEEK) {
+                spanLabel(period, report)
+            } else null
+            Text(
+                text = headline,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        FilledTonalIconButton(
+            onClick = onNext,
+            enabled = canGoForward,
+            shapes = IconButtonDefaults.shapes(),
+            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                disabledContentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.25f)
+            ),
+            modifier = Modifier.size(36.dp)
+        ) {
+            Icon(
+                Icons.AutoMirrored.Rounded.ArrowForward,
+                contentDescription = str("listening_stats_next_period"),
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 
@@ -392,19 +499,75 @@ internal fun StatsCard(
 ) {
     Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier) {
         Column(Modifier.fillMaxWidth().padding(20.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    if (subtitle != null) {
-                        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                if (action != null) {
-                    TextButton(shapes = ButtonDefaults.shapes(), onClick = action) { Text(str("listening_stats_show_all")) }
-                }
-            }
+            com.alananasss.kittytune.ui.common.InlineSectionHeader(
+                title = title,
+                subtitle = subtitle,
+                titleStyle = MaterialTheme.typography.titleMedium,
+                titleFontWeight = FontWeight.SemiBold,
+                actionTooltip = str("listening_stats_show_all"),
+                arrowSize = 22.dp,
+                onAction = action,
+            )
             Spacer(Modifier.height(12.dp))
             content()
+        }
+    }
+}
+
+/** Heading and quick action for the artist and arcade panels. */
+@Composable
+internal fun StatsPanelHeader(
+    title: String,
+    icon: ImageVector,
+    iconShape: Shape,
+    iconContainer: Color,
+    iconContent: Color,
+    actionLabel: String,
+    actionIcon: ImageVector,
+    onAction: () -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+) {
+    val click = hapticAction(action = onAction)
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(44.dp).background(iconContainer, iconShape), contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = null, tint = iconContent, modifier = Modifier.size(22.dp))
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.semantics { heading() },
+            )
+            if (subtitle != null) {
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (LocalDensity.current.fontScale >= 1.5f) {
+            FilledTonalIconButton(onClick = click, shapes = IconButtonDefaults.shapes()) {
+                Icon(actionIcon, contentDescription = actionLabel, modifier = Modifier.size(20.dp))
+            }
+        } else {
+            FilledTonalButton(
+                onClick = click,
+                shapes = ButtonDefaults.shapes(),
+                contentPadding = ButtonDefaults.SmallContentPadding,
+                modifier = Modifier.widthIn(max = 144.dp),
+            ) {
+                Text(
+                    text = actionLabel,
+                    modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.width(6.dp))
+                Icon(actionIcon, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
         }
     }
 }
@@ -481,7 +644,7 @@ internal fun periodHeadline(period: ReportPeriod, offset: Int, report: Listening
             ReportPeriod.ALL_TIME -> str("listening_stats_period_all")
         }
         -1 -> when (period) {
-            ReportPeriod.WEEK -> str("listening_stats_period_week_last")
+            ReportPeriod.WEEK -> spanLabel(period, report)
             ReportPeriod.MONTH -> str("listening_stats_period_month_last")
             ReportPeriod.YEAR -> str("listening_stats_period_year_last")
             ReportPeriod.ALL_TIME -> str("listening_stats_period_all")

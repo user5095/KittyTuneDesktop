@@ -1,6 +1,7 @@
 package com.alananasss.kittytune.ui.profile
 
 import com.alananasss.kittytune.core.trackTextInput
+import com.alananasss.kittytune.ui.common.settingHighlight
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -56,6 +57,10 @@ import com.alananasss.kittytune.data.sync.SyncPeers
 import com.alananasss.kittytune.data.sync.SyncPlayback
 import com.alananasss.kittytune.data.sync.SyncScheduler
 import com.alananasss.kittytune.data.sync.SyncService
+import com.alananasss.kittytune.data.sync.NetLog
+import com.alananasss.kittytune.data.sync.WindowsFirewall
+import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Public
 import com.alananasss.kittytune.ui.common.QrCode
 import com.alananasss.kittytune.ui.common.ScrollableColumn
 import com.alananasss.kittytune.ui.common.SettingsGroupTitle
@@ -229,9 +234,12 @@ fun SyncDevicesPage() {
             },
         )
 
+        FirewallCard(onStatus = { status = it })
+
         Button(
             onClick = { pairing = true },
             shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.settingHighlight("sync_pair_device", CircleShape),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
         ) {
             Icon(Icons.Rounded.Add, null, modifier = Modifier.size(18.dp))
@@ -249,7 +257,7 @@ fun SyncDevicesPage() {
         }
 
         if (devices.isNotEmpty()) {
-            SettingsGroupTitle(str("sync_devices"))
+            SettingsGroupTitle(str("sync_devices"), Modifier.settingHighlight("sync_devices"))
             devices.forEachIndexed { index, device ->
                 DeviceRow(
                     device = device,
@@ -274,6 +282,7 @@ fun SyncOptionsPage() {
     var syncLikesEnabled by remember { mutableStateOf(playerPrefs.getSyncLikesEnabled()) }
     var syncListensEnabled by remember { mutableStateOf(playerPrefs.getSyncListensEnabled()) }
     val independent by ConnectManager.independent.collectAsState()
+    val internetControl by ConnectManager.internetControl.collectAsState()
 
     Column(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -284,6 +293,7 @@ fun SyncOptionsPage() {
             SettingsItem(
                 shape = getSettingsShape(3, 0),
                 title = str("sync_listens_title"),
+                highlightKey = "sync_listens_title",
                 subtitle = str("sync_listens_sub"),
                 icon = Icons.Rounded.BarChart,
                 hasSwitch = true,
@@ -291,12 +301,17 @@ fun SyncOptionsPage() {
                 onSwitchChange = { enabled ->
                     syncListensEnabled = enabled
                     playerPrefs.setSyncListensEnabled(enabled)
-                    if (enabled) scope.launch { com.alananasss.kittytune.data.sync.SyncApply.reconcile() }
+                    if (enabled) scope.launch {
+                        runCatching { com.alananasss.kittytune.data.sync.SyncApply.reconcile() }
+                            .onFailure { System.err.println("Sync could not recover listening statistics (${it.message})") }
+                        SyncScheduler.triggerImmediateSync("listening statistics enabled")
+                    }
                 },
             )
             SettingsItem(
                 shape = getSettingsShape(3, 1),
                 title = str("sync_likes_title"),
+                highlightKey = "sync_likes_title",
                 subtitle = str("sync_likes_sub"),
                 icon = Icons.Rounded.Favorite,
                 hasSwitch = true,
@@ -316,6 +331,7 @@ fun SyncOptionsPage() {
             SettingsItem(
                 shape = getSettingsShape(3, 2),
                 title = str("sync_playback_title"),
+                highlightKey = "sync_playback_title",
                 subtitle = str("sync_playback_sub"),
                 icon = Icons.Rounded.SyncAlt,
                 hasSwitch = true,
@@ -326,6 +342,22 @@ fun SyncOptionsPage() {
                 },
             )
         }
+
+        // Off by default: it reaches the other device through public brokers, which some will not want.
+        SettingsGroupTitle(str("connect_internet_section"))
+        SettingsItem(
+            shape = getSettingsShape(1, 0),
+            title = str("connect_internet_title"),
+            highlightKey = "connect_internet_title",
+            subtitle = str("connect_internet_sub"),
+            icon = Icons.Rounded.Public,
+            hasSwitch = true,
+            switchState = internetControl,
+            onSwitchChange = { enabled ->
+                ConnectManager.setInternetControl(enabled)
+                if (enabled) SyncScheduler.triggerImmediateSync("internet control enabled")
+            },
+        )
 
         SyncHistorySection()
     }
@@ -431,6 +463,7 @@ private fun StatusCard(
                         onClick = onSyncNow,
                         enabled = !isSyncing && canDial,
                         shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.settingHighlight("sync_now", CircleShape),
                     ) {
                         Text(str("sync_now"))
                     }
@@ -622,6 +655,10 @@ internal fun PairDeviceDialog(
                     modifier = Modifier.align(Alignment.CenterHorizontally),
                 )
 
+                // The phone has to be able to call in for everything after pairing, so the firewall is
+                // dealt with here, before it turns into "paired, but both show offline".
+                FirewallCard(onStatus = { error = it }, compact = true)
+
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(shapes = ButtonDefaults.shapes(), onClick = {
                         clipboard.setText(AnnotatedString(code))
@@ -724,7 +761,7 @@ private fun AdvancedSection(
                 deviceName = it
                 SyncLog.deviceName = it
             },
-            label = { Text(str("sync_device_name")) },
+            label = { Text(str("sync_device_name"), Modifier.settingHighlight("sync_device_name")) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().trackTextInput(),
         )
@@ -737,6 +774,7 @@ private fun AdvancedSection(
             SettingsItem(
                 shape = getSettingsShape(3, 0),
                 title = str("sync_listener"),
+                highlightKey = "sync_listener",
                 subtitle = str("sync_listener_sub"),
                 hasSwitch = true,
                 switchState = listenerOn,
@@ -748,11 +786,13 @@ private fun AdvancedSection(
             SettingsItem(
                 shape = getSettingsShape(3, 1),
                 title = str("sync_address"),
+                highlightKey = "sync_address",
                 subtitle = "${SyncService.localAddress()}:${SyncService.port}",
             )
             SettingsItem(
                 shape = getSettingsShape(3, 2),
                 title = str("sync_events_held_title"),
+                highlightKey = "sync_events_held_title",
                 subtitle = str("sync_events_held", SyncLog.size()),
             )
         }
@@ -768,7 +808,13 @@ private fun AdvancedSection(
                 clipboard.setText(AnnotatedString(code))
                 onStatus(str("sync_code_copied"))
             }) {
-                Text(str("sync_copy_code"))
+                Text(str("sync_copy_code"), Modifier.settingHighlight("sync_copy_code"))
+            }
+            TextButton(shapes = ButtonDefaults.shapes(), onClick = {
+                clipboard.setText(AnnotatedString(NetLog.dump()))
+                onStatus(str("sync_diagnostics_copied"))
+            }) {
+                Text(str("sync_copy_diagnostics"), Modifier.settingHighlight("sync_copy_diagnostics"))
             }
             TextButton(shapes = ButtonDefaults.shapes(), onClick = {
                 SyncService.regeneratePairingSecret()
@@ -778,7 +824,67 @@ private fun AdvancedSection(
                 generation++
                 onStatus(str("sync_code_regenerated"))
             }) {
-                Text(str("sync_regenerate_code"))
+                Text(str("sync_regenerate_code"), Modifier.settingHighlight("sync_regenerate_code"))
+            }
+        }
+    }
+}
+
+/**
+ * Offers to let phones through Windows Firewall, shown only on Windows while KittyTune's rules are missing.
+ *
+ * Without them Windows drops the phone's calls on a Public network, or for good once its "allow access?"
+ * prompt was dismissed, and pairing "works" while both devices show each other offline.
+ */
+@Composable
+private fun FirewallCard(onStatus: (String) -> Unit, compact: Boolean = false) {
+    if (!WindowsFirewall.isWindows) return
+    val scope = rememberCoroutineScope()
+    var present by remember { mutableStateOf<Boolean?>(true) }
+    var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { present = WindowsFirewall.rulesPresent() }
+    if (present != false) return
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(if (compact) 12.dp else 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Security, null, tint = MaterialTheme.colorScheme.onTertiaryContainer, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    str("sync_firewall_card_title"),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                )
+            }
+            Text(
+                str("sync_firewall_card_body"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+            )
+            FilledTonalButton(
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        val ok = WindowsFirewall.allow()
+                        busy = false
+                        present = WindowsFirewall.rulesPresent()
+                        onStatus(str(if (ok) "sync_firewall_done" else "sync_firewall_failed"))
+                        if (ok) ConnectManager.networkChanged()
+                    }
+                },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                }
+                Text(str("sync_firewall_allow"), Modifier.settingHighlight("sync_firewall_allow"))
             }
         }
     }

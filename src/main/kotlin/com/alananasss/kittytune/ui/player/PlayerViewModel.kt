@@ -16,13 +16,25 @@ import com.alananasss.kittytune.media.MediaMetadata
 import com.alananasss.kittytune.media.Player
 import com.alananasss.kittytune.media.Player as ExoPlayer
 import com.alananasss.kittytune.R
+import com.alananasss.kittytune.audio.ai.AiDetectionManager
 import com.alananasss.kittytune.data.*
+import com.alananasss.kittytune.data.discord.DiscordPresenceStatus
+import com.alananasss.kittytune.data.discord.DiscordRPC
+import com.alananasss.kittytune.data.discord.discordActivity
 import com.alananasss.kittytune.data.sync.*
+import com.alananasss.kittytune.data.local.AppDatabase
 import com.alananasss.kittytune.data.local.LocalPlaylist
+import com.alananasss.kittytune.data.local.LocalTrack
+import com.alananasss.kittytune.data.local.savedArtworkUri
 import com.alananasss.kittytune.data.local.LyricsAlignment
 import com.alananasss.kittytune.data.local.RadioEligibility
 import com.alananasss.kittytune.data.local.LyricsDisplayStyle
 import com.alananasss.kittytune.data.local.PlayerPreferences
+import com.alananasss.kittytune.data.together.TOGETHER_SYNC_TOLERANCE_MS
+import com.alananasss.kittytune.data.together.TogetherSyncPlayback
+import com.alananasss.kittytune.data.together.Together
+import com.alananasss.kittytune.data.together.TogetherLinks
+import com.alananasss.kittytune.data.together.togetherDiscordParty
 import com.alananasss.kittytune.data.audio.AutoEqProfileData
 import com.alananasss.kittytune.data.audio.ConnectedHeadphone
 import com.alananasss.kittytune.data.audio.HeadphoneDetector
@@ -31,6 +43,10 @@ import com.alananasss.kittytune.data.network.LrcLibClient
 import com.alananasss.kittytune.data.ListeningStatsRepository
 import com.alananasss.kittytune.data.network.LrcLibResponse
 import com.alananasss.kittytune.data.network.RetrofitClient
+import com.alananasss.kittytune.data.PlaybackTrackKey
+import com.alananasss.kittytune.data.matchesPlayback
+import com.alananasss.kittytune.data.playbackKey
+import com.alananasss.kittytune.data.spotify.spotifyCatalogTrackId
 import com.alananasss.kittytune.domain.*
 import com.alananasss.kittytune.ui.player.lyrics.LyricLine
 import com.alananasss.kittytune.ui.player.lyrics.LyricsUtils
@@ -104,13 +120,17 @@ data class UnifiedLyricResult(
     val provider: String,
     val rawContent: String? = null,
     val previewText: String? = null
-)
+) {
+    val key: String get() = "${PreferredLyricsProvider.fromName(provider)?.name ?: provider}/$id"
+}
 
 class PlayerViewModel(application: Application) : AndroidViewModel(application), com.alananasss.kittytune.data.together.TogetherPlayer {
     // configure() captures state synchronously in init, including a restored nonempty queue.
     private val connectQueueWindow = com.alananasss.kittytune.data.sync.ConnectQueueWindow()
 
     private var remotePeer by mutableStateOf<ConnectPeerState?>(null)
+    private var connectAiVerdict by mutableStateOf<Pair<PlaybackTrackKey, ConnectAiVerdict>?>(null)
+    private var localAiResult by mutableStateOf<AiDetectionManager.Result?>(null)
     private var remoteDeviceId by mutableStateOf<String?>(null)
     private var remotePosition by mutableLongStateOf(0L)
     private var remoteTrackLiked by mutableStateOf(false)
@@ -139,11 +159,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     val uiIsLiked: Boolean get() = if (isRemotePlayback) remotePeer?.snapshot?.isLiked ?: remoteTrackLiked else isLiked
     val uiCurrentTrack: Track?
-        get() = if (isRemotePlayback) remotePeer?.snapshot?.let { it.queue.getOrNull(it.currentIndex) } else currentTrack
+        get() = if (isRemotePlayback) remotePeer?.track else currentTrack
     val uiIsPlaying: Boolean
-        get() = if (isRemotePlayback) remotePeer?.connected == true && remotePeer?.snapshot?.isPlaying == true else (isPlaying || (isLoading && playWhenReady))
+        get() = if (isRemotePlayback) remotePeer?.isPlaying == true else isPlaying || (isLoading && playWhenReady)
     val uiDuration: Long
-        get() = if (isRemotePlayback) uiCurrentTrack?.durationMs ?: 0L else duration
+        get() = if (isRemotePlayback) remotePeer?.snapshot?.playbackDurationMs ?: 0L else duration
     internal val uiPlaybackPosition: Long
         get() = if (isRemotePlayback) remotePosition else currentPosition
     val uiCurrentPosition: Long
@@ -159,14 +179,41 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             runCatching { RepeatMode.valueOf(it) }.getOrDefault(RepeatMode.NONE)
         } ?: RepeatMode.NONE else repeatMode
 
-    private fun routeRemote(action: String, value: Long = 0, value2: Long = 0): Boolean {
+    val uiAiDetectionResult: AiDetectionManager.Result?
+        get() = aiVerdictFor(uiCurrentTrack)?.let {
+            AiDetectionManager.Result(it.score, it.isAi, AiDetectionManager.Status.DONE)
+        } ?: localAiResult.takeUnless { isRemotePlayback || it?.status == AiDetectionManager.Status.DONE }
+
+    private fun aiVerdictFor(track: Track?): ConnectAiVerdict? =
+        connectAiVerdict?.takeIf { it.first == track?.playbackKey() }?.second
+
+    private fun rememberAiVerdict(track: Track?, verdict: ConnectAiVerdict?) {
+        if (track != null && verdict != null && verdict.score in 0f..1f) {
+            connectAiVerdict = track.playbackKey() to verdict
+        }
+    }
+
+    internal fun remotePositionForLyrics(): Long =
+        if (isScrubbing) uiCurrentPosition else remotePeer?.position() ?: 0L
+
+    private fun routeRemote(action: String, value: Long = 0, value2: Long = 0, state: PlaybackSnapshot? = null): Boolean {
         if (applyingConnectCommand || applyingTogether) return false
         val id = ConnectManager.selectedDevice.value ?: return false
-        ConnectManager.command(id, action, value, value2 = value2)
+        ConnectManager.command(id, action, value, state, value2, remotePeer?.takeIf { it.deviceId == id })
         return true
     }
 
     private fun observeConnectPlayer() {
+        viewModelScope.launch {
+            AiDetectionManager.result.collect { result ->
+                localAiResult = result
+                if (result?.status == AiDetectionManager.Status.DONE && ConnectManager.selectedDevice.value == null) {
+                    val track = currentTrack ?: return@collect
+                    rememberAiVerdict(track, ConnectAiVerdict(result.score, result.isAi))
+                    ConnectManager.publish(connectSnapshot())
+                }
+            }
+        }
         viewModelScope.launch {
             ConnectManager.feedback.collect { message ->
                 if (message.isNotBlank() && message != "✓") _uiEvent.emit(message)
@@ -175,12 +222,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         viewModelScope.launch {
             combine(ConnectManager.peers, ConnectManager.selectedDevice, ConnectManager.visible) { peers, id, visible ->
                 Triple(id, id?.let(peers::get), visible)
-            }.collect { (id, peer, visible) ->
-                if (id != null && isPlaying) MusicManager.player.pause()
-                val previousTrackId = uiCurrentTrack?.id
+            }.distinctUntilChanged().collect { (id, peer, visible) ->
+                val outputChanged = remoteDeviceId != id || remotePeer != peer
+                val previousTrack = uiCurrentTrack
                 remoteDeviceId = id
                 remotePeer = peer
+                if (id != null && isPlaying) MusicManager.player.pause()
                 val displayedTrack = uiCurrentTrack
+                rememberAiVerdict(peer?.track, peer?.snapshot?.aiVerdict)
                 val remoteLiked = peer?.snapshot?.isLiked
                 remoteTrackLiked = remoteLiked ?: (displayedTrack?.let { LikeRepository.isTrackLiked(it.id) } == true)
                 if (remoteLiked != null && displayedTrack != null) {
@@ -189,12 +238,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         if (remoteLiked) LikeRepository.addLike(displayedTrack) else LikeRepository.removeLike(displayedTrack.id)
                     }
                 }
-                val remoteSpeed = peer?.snapshot?.speed
+                val remoteSpeed = peer?.snapshot?.playbackSpeed
                 if (remoteSpeed != null && isRemotePlayback && effectsState.speed != remoteSpeed) {
                     effectsState = effectsState.copy(speed = remoteSpeed)
+                    clearModifiedAudioFxPreset()
                 }
-                if (displayedTrack != null && displayedTrack.id != previousTrackId) loadLyrics(displayedTrack)
+                if (displayedTrack != null && displayedTrack.playbackKey() != previousTrack?.playbackKey()) {
+                    loadLyrics(displayedTrack)
+                }
                 remotePosition = peer?.position() ?: 0L
+                if (outputChanged) updateMprisPlayback()
                 remoteTicker?.cancel()
                 if (visible && peer?.connected == true && peer.snapshot?.isPlaying == true) {
                     remoteTicker = viewModelScope.launch {
@@ -262,6 +315,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     val isScrubbing: Boolean get() = scrubPreview != null
     internal var seekBarRevision by mutableLongStateOf(0L)
         private set
+    private var isLocalSeekPending by mutableStateOf(false)
+    internal val uiSeekPending: Boolean get() = !isRemotePlayback && isLocalSeekPending
     var isPlayerExpanded by mutableStateOf(false)
     var isLiked by mutableStateOf(false)
 
@@ -326,12 +381,40 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var equalizerState by mutableStateOf(playerPrefs.getEqualizerState())
         private set
 
+    var audioFxPresets by mutableStateOf(playerPrefs.getAudioFxPresets())
+        private set
+    private var audioFxPresetActivation by mutableStateOf(playerPrefs.getAudioFxPresetActivation())
+
+    val currentAudioFxPreset: AudioFxPreset
+        get() = AudioFxPreset(effectsState, equalizerState)
+
+    /**
+     * The preset that sounds like what is playing now: the one last turned on when it still matches,
+     * otherwise any preset with the same sound (saving the current sound makes that preset active).
+     */
+    val activeAudioFxPresetName: String?
+        get() {
+            val current = currentAudioFxPreset.portable()
+            audioFxPresetActivation?.name?.let { if (audioFxPresets[it] == current) return it }
+            return audioFxPresets.entries.firstOrNull { it.value == current }?.key
+        }
+
+    fun isAudioFxPresetActive(name: String): Boolean = audioFxPresets[name] == currentAudioFxPreset.portable()
+
     /** Line-by-line lyrics fill top to bottom as they are sung (the "Sweep" line animation). */
     var lyricsSweepEnabled by mutableStateOf(playerPrefs.getLyricsSweepEnabled())
+        private set
+    var lyricsFullScreenSweepEnabled by mutableStateOf(playerPrefs.getLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarSweepEnabled by mutableStateOf(playerPrefs.getLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
         private set
 
     /** What long instrumental gaps in the lyrics show. */
     var instrumentalIndicatorStyle by mutableStateOf(playerPrefs.getInstrumentalIndicatorStyle())
+        private set
+    var lyricsFullScreenInstrumentalIndicatorStyle by mutableStateOf(playerPrefs.getInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarInstrumentalIndicatorStyle by mutableStateOf(playerPrefs.getInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
         private set
 
     init {
@@ -671,10 +754,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var playlistForMenu by mutableStateOf<Playlist?>(null)
 
     var selectedTrackForSheet by mutableStateOf<Track?>(null)
-    var isLocalDetailsMode by mutableStateOf(false)
-    var localFilePathForDetails by mutableStateOf<String?>(null)
 
     var showDetailsSheet by mutableStateOf(false)
+    var showTrackActionOfflineDialog by mutableStateOf(false)
 
     var showCommentsSheet by mutableStateOf(false)
     val commentsList = mutableStateListOf<Comment>()
@@ -742,29 +824,78 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var playedTrackIds by mutableStateOf<Set<Long>>(emptySet())
         private set
 
-    var queueState by mutableStateOf<List<Track>>(emptyList())
+    var queueState by mutableStateOf<List<Track>>(emptyList(), referentialEqualityPolicy())
         private set
     var currentQueueIndex by mutableIntStateOf(-1)
 
+    var isPreciseSpeedSearchTemp = false
     var isPreciseLyricsSearchEnabled by mutableStateOf(playerPrefs.getPreciseLyricsSearchEnabled())
     var isAppleMusicEffectEnabled by mutableStateOf(playerPrefs.getLyricsAppleEffectEnabled())
+        private set
+    var lyricsFullScreenAppleMusicEffectEnabled by mutableStateOf(playerPrefs.getLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarAppleMusicEffectEnabled by mutableStateOf(playerPrefs.getLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
     var isWordSyncEnabled by mutableStateOf(playerPrefs.getLyricsWordSyncEnabled())
+        private set
+    var lyricsFullScreenWordSyncEnabled by mutableStateOf(playerPrefs.getLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarWordSyncEnabled by mutableStateOf(playerPrefs.getLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
 
     fun toggleAppleMusicEffect(enabled: Boolean) {
         isAppleMusicEffectEnabled = enabled
-        playerPrefs.setLyricsAppleEffectEnabled(enabled)
+        playerPrefs.setLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun toggleFullScreenAppleMusicEffect(enabled: Boolean) {
+        lyricsFullScreenAppleMusicEffectEnabled = enabled
+        playerPrefs.setLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun toggleSidebarAppleMusicEffect(enabled: Boolean) {
+        lyricsSidebarAppleMusicEffectEnabled = enabled
+        playerPrefs.setLyricsAppleEffectEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun toggleWordSync(enabled: Boolean) {
         isWordSyncEnabled = enabled
-        playerPrefs.setLyricsWordSyncEnabled(enabled)
+        playerPrefs.setLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun toggleFullScreenWordSync(enabled: Boolean) {
+        lyricsFullScreenWordSyncEnabled = enabled
+        playerPrefs.setLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun toggleSidebarWordSync(enabled: Boolean) {
+        lyricsSidebarWordSyncEnabled = enabled
+        playerPrefs.setLyricsWordSyncEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     var isDuetViewEnabled by mutableStateOf(playerPrefs.getLyricsDuetViewEnabled())
+        private set
+    var lyricsFullScreenDuetViewEnabled by mutableStateOf(playerPrefs.getLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarDuetViewEnabled by mutableStateOf(playerPrefs.getLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
 
     fun toggleDuetView(enabled: Boolean) {
         isDuetViewEnabled = enabled
-        playerPrefs.setLyricsDuetViewEnabled(enabled)
+        playerPrefs.setLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+        if (enabled) currentTrack?.let { refineLyricVoices(it) }
+    }
+
+    fun toggleFullScreenDuetView(enabled: Boolean) {
+        lyricsFullScreenDuetViewEnabled = enabled
+        playerPrefs.setLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+        if (enabled) currentTrack?.let { refineLyricVoices(it) }
+    }
+
+    fun toggleSidebarDuetView(enabled: Boolean) {
+        lyricsSidebarDuetViewEnabled = enabled
+        playerPrefs.setLyricsDuetViewEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
         if (enabled) currentTrack?.let { refineLyricVoices(it) }
     }
 
@@ -778,8 +909,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         duetBlacklist = playerPrefs.getLyricsDuetBlacklist()
     }
 
-    fun isDuetActiveForTrack(track: Track?): Boolean =
-        isDuetViewEnabled && (track == null || !isTrackDuetBlacklisted(track.id))
+    fun isDuetActiveForTrack(track: Track?, isFullScreen: Boolean = false, isSidebar: Boolean = false): Boolean =
+        duetViewEnabledFor(isFullScreen, isSidebar) && (track == null || !isTrackDuetBlacklisted(track.id))
 
     var lyricsUiStyle by mutableStateOf(playerPrefs.getLyricsUiStyle())
         private set
@@ -788,6 +919,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var lyricsSidebarUiStyle by mutableStateOf(playerPrefs.getLyricsSidebarUiStyle())
         private set
     var lyricsFont by mutableStateOf(playerPrefs.getLyricsFont())
+        private set
+    var lyricsFullScreenFont by mutableStateOf(playerPrefs.getLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarFont by mutableStateOf(playerPrefs.getLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
         private set
     var playerSliderStyle by mutableStateOf(playerPrefs.getPlayerSliderStyle())
         private set
@@ -799,15 +934,39 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         private set
     var lyricsLrcBounceEnabled by mutableStateOf(playerPrefs.getLyricsLrcBounceEnabled())
         private set
+    var lyricsFullScreenLrcBounceEnabled by mutableStateOf(playerPrefs.getLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarLrcBounceEnabled by mutableStateOf(playerPrefs.getLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
     var lyricsSplitBackingVocals by mutableStateOf(playerPrefs.getLyricsSplitBackingVocals())
+        private set
+    var lyricsFullScreenSplitBackingVocals by mutableStateOf(playerPrefs.getLyricsSplitBackingVocals(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarSplitBackingVocals by mutableStateOf(playerPrefs.getLyricsSplitBackingVocals(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
         private set
     var lyricsRevealWords by mutableStateOf(playerPrefs.getLyricsRevealWords())
         private set
+    var lyricsFullScreenRevealWords by mutableStateOf(playerPrefs.getLyricsRevealWords(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarRevealWords by mutableStateOf(playerPrefs.getLyricsRevealWords(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
     var lyricsBounceFactor by mutableFloatStateOf(playerPrefs.getLyricsBounceFactor())
+        private set
+    var lyricsFullScreenBounceFactor by mutableFloatStateOf(playerPrefs.getLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarBounceFactor by mutableFloatStateOf(playerPrefs.getLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
         private set
     var lyricsGlowFactor by mutableFloatStateOf(playerPrefs.getLyricsGlowFactor())
         private set
+    var lyricsFullScreenGlowFactor by mutableFloatStateOf(playerPrefs.getLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarGlowFactor by mutableFloatStateOf(playerPrefs.getLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
     var lyricsFillTransitionWidth by mutableFloatStateOf(playerPrefs.getLyricsFillTransitionWidth())
+        private set
+    var lyricsFullScreenFillTransitionWidth by mutableFloatStateOf(playerPrefs.getLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarFillTransitionWidth by mutableFloatStateOf(playerPrefs.getLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
         private set
     var lyricsLineSpacing by mutableFloatStateOf(playerPrefs.getLyricsLineSpacing())
         private set
@@ -835,23 +994,33 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         private set
 
     fun updateLyricsUiStyle(style: com.alananasss.kittytune.data.local.LyricsUiStyle) {
-        lyricsUiStyle = style
-        playerPrefs.setLyricsUiStyle(style)
+        lyricsUiStyle = com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED
+        playerPrefs.setLyricsUiStyle(com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED)
     }
 
     fun updateLyricsFullScreenUiStyle(style: com.alananasss.kittytune.data.local.LyricsUiStyle) {
-        lyricsFullScreenUiStyle = style
-        playerPrefs.setLyricsFullScreenUiStyle(style)
+        lyricsFullScreenUiStyle = com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED
+        playerPrefs.setLyricsFullScreenUiStyle(com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED)
     }
 
     fun updateLyricsSidebarUiStyle(style: com.alananasss.kittytune.data.local.LyricsUiStyle) {
-        lyricsSidebarUiStyle = style
-        playerPrefs.setLyricsSidebarUiStyle(style)
+        lyricsSidebarUiStyle = com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED
+        playerPrefs.setLyricsSidebarUiStyle(com.alananasss.kittytune.data.local.LyricsUiStyle.ENHANCED)
     }
 
     fun updateLyricsFont(font: com.alananasss.kittytune.data.local.LyricsFont) {
         lyricsFont = font
-        playerPrefs.setLyricsFont(font)
+        playerPrefs.setLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, font)
+    }
+
+    fun updateLyricsFullScreenFont(font: com.alananasss.kittytune.data.local.LyricsFont) {
+        lyricsFullScreenFont = font
+        playerPrefs.setLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, font)
+    }
+
+    fun updateLyricsSidebarFont(font: com.alananasss.kittytune.data.local.LyricsFont) {
+        lyricsSidebarFont = font
+        playerPrefs.setLyricsFont(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, font)
     }
 
     fun updatePlayerSliderStyle(style: com.alananasss.kittytune.data.local.PlayerSliderStyle) {
@@ -876,32 +1045,248 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     fun updateLyricsLrcBounceEnabled(enabled: Boolean) {
         lyricsLrcBounceEnabled = enabled
-        playerPrefs.setLyricsLrcBounceEnabled(enabled)
+        playerPrefs.setLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenLrcBounceEnabled(enabled: Boolean) {
+        lyricsFullScreenLrcBounceEnabled = enabled
+        playerPrefs.setLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarLrcBounceEnabled(enabled: Boolean) {
+        lyricsSidebarLrcBounceEnabled = enabled
+        playerPrefs.setLyricsLrcBounceEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun updateLyricsSplitBackingVocals(enabled: Boolean) {
         lyricsSplitBackingVocals = enabled
-        playerPrefs.setLyricsSplitBackingVocals(enabled)
+        playerPrefs.setLyricsSplitBackingVocals(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenSplitBackingVocals(enabled: Boolean) {
+        lyricsFullScreenSplitBackingVocals = enabled
+        playerPrefs.setLyricsSplitBackingVocals(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarSplitBackingVocals(enabled: Boolean) {
+        lyricsSidebarSplitBackingVocals = enabled
+        playerPrefs.setLyricsSplitBackingVocals(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun updateLyricsRevealWords(enabled: Boolean) {
         lyricsRevealWords = enabled
-        playerPrefs.setLyricsRevealWords(enabled)
+        playerPrefs.setLyricsRevealWords(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenRevealWords(enabled: Boolean) {
+        lyricsFullScreenRevealWords = enabled
+        playerPrefs.setLyricsRevealWords(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarRevealWords(enabled: Boolean) {
+        lyricsSidebarRevealWords = enabled
+        playerPrefs.setLyricsRevealWords(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
     }
 
     fun updateLyricsBounceFactor(factor: Float) {
         lyricsBounceFactor = factor
-        playerPrefs.setLyricsBounceFactor(factor)
+        playerPrefs.setLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, factor)
+    }
+
+    fun updateLyricsFullScreenBounceFactor(factor: Float) {
+        lyricsFullScreenBounceFactor = factor
+        playerPrefs.setLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, factor)
+    }
+
+    fun updateLyricsSidebarBounceFactor(factor: Float) {
+        lyricsSidebarBounceFactor = factor
+        playerPrefs.setLyricsBounceFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, factor)
     }
 
     fun updateLyricsGlowFactor(factor: Float) {
         lyricsGlowFactor = factor
-        playerPrefs.setLyricsGlowFactor(factor)
+        playerPrefs.setLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, factor)
+    }
+
+    fun updateLyricsFullScreenGlowFactor(factor: Float) {
+        lyricsFullScreenGlowFactor = factor
+        playerPrefs.setLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, factor)
+    }
+
+    fun updateLyricsSidebarGlowFactor(factor: Float) {
+        lyricsSidebarGlowFactor = factor
+        playerPrefs.setLyricsGlowFactor(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, factor)
     }
 
     fun updateLyricsFillTransitionWidth(width: Float) {
         lyricsFillTransitionWidth = width
-        playerPrefs.setLyricsFillTransitionWidth(width)
+        playerPrefs.setLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, width)
+    }
+
+    fun updateLyricsFullScreenFillTransitionWidth(width: Float) {
+        lyricsFullScreenFillTransitionWidth = width
+        playerPrefs.setLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, width)
+    }
+
+    fun updateLyricsSidebarFillTransitionWidth(width: Float) {
+        lyricsSidebarFillTransitionWidth = width
+        playerPrefs.setLyricsFillTransitionWidth(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, width)
+    }
+
+    fun updateLyricsSweepEnabled(enabled: Boolean) {
+        lyricsSweepEnabled = enabled
+        playerPrefs.setLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+    }
+
+    fun updateLyricsFullScreenSweepEnabled(enabled: Boolean) {
+        lyricsFullScreenSweepEnabled = enabled
+        playerPrefs.setLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+    }
+
+    fun updateLyricsSidebarSweepEnabled(enabled: Boolean) {
+        lyricsSidebarSweepEnabled = enabled
+        playerPrefs.setLyricsSweepEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+    }
+
+    fun updateInstrumentalIndicatorStyle(style: com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle) {
+        instrumentalIndicatorStyle = style
+        playerPrefs.setInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, style)
+    }
+
+    fun updateLyricsFullScreenInstrumentalIndicatorStyle(style: com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle) {
+        lyricsFullScreenInstrumentalIndicatorStyle = style
+        playerPrefs.setInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, style)
+    }
+
+    fun updateLyricsSidebarInstrumentalIndicatorStyle(style: com.alananasss.kittytune.data.local.InstrumentalIndicatorStyle) {
+        lyricsSidebarInstrumentalIndicatorStyle = style
+        playerPrefs.setInstrumentalIndicatorStyle(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, style)
+    }
+
+    fun lyricsFontFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenFont
+        isSidebar -> lyricsSidebarFont
+        else -> lyricsFont
+    }
+
+    fun fontSizeFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenFontSize
+        isSidebar -> lyricsSidebarFontSize
+        else -> lyricsFontSize
+    }
+
+    fun alignmentFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenAlignment
+        isSidebar -> lyricsSidebarAlignment
+        else -> lyricsAlignment
+    }
+
+    fun lineBlurFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenLineBlurEnabled
+        isSidebar -> lyricsSidebarLineBlurEnabled
+        else -> lyricsLineBlurEnabled
+    }
+
+    fun lineSpacingFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenLineSpacing
+        isSidebar -> lyricsSidebarLineSpacing
+        else -> lyricsLineSpacing
+    }
+
+    fun activeScaleFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenActiveScale
+        isSidebar -> lyricsSidebarActiveScale
+        else -> lyricsActiveScale
+    }
+
+    fun horizontalMarginFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenHorizontalMargin
+        isSidebar -> lyricsSidebarHorizontalMargin
+        else -> lyricsHorizontalMargin
+    }
+
+    fun verticalOffsetFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenVerticalOffset
+        isSidebar -> lyricsSidebarVerticalOffset
+        else -> lyricsVerticalOffset
+    }
+
+    fun wordSyncEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenWordSyncEnabled
+        isSidebar -> lyricsSidebarWordSyncEnabled
+        else -> isWordSyncEnabled
+    }
+
+    fun appleMusicEffectEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenAppleMusicEffectEnabled
+        isSidebar -> lyricsSidebarAppleMusicEffectEnabled
+        else -> isAppleMusicEffectEnabled
+    }
+
+    fun duetViewEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenDuetViewEnabled
+        isSidebar -> lyricsSidebarDuetViewEnabled
+        else -> isDuetViewEnabled
+    }
+
+    fun splitBackingVocalsFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenSplitBackingVocals
+        isSidebar -> lyricsSidebarSplitBackingVocals
+        else -> lyricsSplitBackingVocals
+    }
+
+    fun revealWordsFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenRevealWords
+        isSidebar -> lyricsSidebarRevealWords
+        else -> lyricsRevealWords
+    }
+
+    fun sweepEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenSweepEnabled
+        isSidebar -> lyricsSidebarSweepEnabled
+        else -> lyricsSweepEnabled
+    }
+
+    fun instrumentalIndicatorStyleFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenInstrumentalIndicatorStyle
+        isSidebar -> lyricsSidebarInstrumentalIndicatorStyle
+        else -> instrumentalIndicatorStyle
+    }
+
+    fun lrcBounceEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenLrcBounceEnabled
+        isSidebar -> lyricsSidebarLrcBounceEnabled
+        else -> lyricsLrcBounceEnabled
+    }
+
+    fun bounceFactorFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenBounceFactor
+        isSidebar -> lyricsSidebarBounceFactor
+        else -> lyricsBounceFactor
+    }
+
+    fun glowFactorFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenGlowFactor
+        isSidebar -> lyricsSidebarGlowFactor
+        else -> lyricsGlowFactor
+    }
+
+    fun fillTransitionWidthFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenFillTransitionWidth
+        isSidebar -> lyricsSidebarFillTransitionWidth
+        else -> lyricsFillTransitionWidth
+    }
+
+    fun translationEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenTranslationEnabled
+        isSidebar -> lyricsSidebarTranslationEnabled
+        else -> isLyricsTranslationEnabled
+    }
+
+    fun romanizationEnabledFor(isFullScreen: Boolean = false, isSidebar: Boolean = false) = when {
+        isFullScreen -> lyricsFullScreenRomanizationEnabled
+        isSidebar -> lyricsSidebarRomanizationEnabled
+        else -> isRomanizationEnabled
     }
 
     fun updateLyricsLineSpacing(spacing: Float) {
@@ -989,7 +1374,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 updateLyricsSidebarFontSize(22f)
                 updateLyricsSidebarLineSpacing(0f)
                 updateLyricsSidebarHorizontalMargin(0f)
-                updateLyricsSidebarVerticalOffset(0.38f)
+                updateLyricsSidebarVerticalOffset(0.36f)
                 updateLyricsSidebarActiveScale(1.00f)
             }
             else -> {
@@ -1009,6 +1394,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     var isRomanizationEnabled by mutableStateOf(playerPrefs.getLyricsRomanizationEnabled())
+        private set
+    var lyricsFullScreenRomanizationEnabled by mutableStateOf(playerPrefs.getLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarRomanizationEnabled by mutableStateOf(playerPrefs.getLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+
+    val anyRomanizationEnabled: Boolean
+        get() = isRomanizationEnabled || lyricsFullScreenRomanizationEnabled || lyricsSidebarRomanizationEnabled
 
     /** Auto-scroll for lyrics with no timings, and its rate. See [PlainLyricsView]. */
     var isPlainAutoScrollEnabled by mutableStateOf(playerPrefs.getLyricsPlainAutoScroll())
@@ -1074,12 +1467,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     private var romanizationJob: Job? = null
 
-    fun toggleRomanization(enabled: Boolean) {
-        isRomanizationEnabled = enabled
-        playerPrefs.setLyricsRomanizationEnabled(enabled)
-        if (enabled && lyricsLines.isNotEmpty()) {
+    private fun refreshRomanizationState() {
+        if (anyRomanizationEnabled && lyricsLines.isNotEmpty()) {
             fetchRomanizationForCurrentLines()
-        } else if (!enabled) {
+        } else if (!anyRomanizationEnabled) {
             romanizationJob?.cancel()
             for (i in lyricsLines.indices) {
                 val old = lyricsLines[i]
@@ -1088,6 +1479,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 }
             }
         }
+    }
+
+    fun toggleRomanization(enabled: Boolean) {
+        isRomanizationEnabled = enabled
+        playerPrefs.setLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+        refreshRomanizationState()
+    }
+
+    fun toggleFullScreenRomanization(enabled: Boolean) {
+        lyricsFullScreenRomanizationEnabled = enabled
+        playerPrefs.setLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+        refreshRomanizationState()
+    }
+
+    fun toggleSidebarRomanization(enabled: Boolean) {
+        lyricsSidebarRomanizationEnabled = enabled
+        playerPrefs.setLyricsRomanizationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+        refreshRomanizationState()
     }
 
     fun fetchRomanizationForCurrentLines() {
@@ -1116,17 +1525,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     var isLyricsTranslationEnabled by mutableStateOf(playerPrefs.getLyricsTranslationEnabled())
+    var lyricsFullScreenTranslationEnabled by mutableStateOf(playerPrefs.getLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN))
+        private set
+    var lyricsSidebarTranslationEnabled by mutableStateOf(playerPrefs.getLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR))
+        private set
+    val anyTranslationEnabled: Boolean
+        get() = isLyricsTranslationEnabled || lyricsFullScreenTranslationEnabled || lyricsSidebarTranslationEnabled
+
     var lyricsTranslationLang by mutableStateOf(playerPrefs.getLyricsTranslationLang())
     var isTranslatingLyrics by mutableStateOf(false)
     var lastFetchedMxmTrackId: Long? = null
     private var translationJob: Job? = null
 
-    fun toggleLyricsTranslation(enabled: Boolean) {
-        isLyricsTranslationEnabled = enabled
-        playerPrefs.setLyricsTranslationEnabled(enabled)
-        if (enabled && lyricsLines.isNotEmpty()) {
+    private fun refreshTranslationState() {
+        if (anyTranslationEnabled && lyricsLines.isNotEmpty()) {
             fetchTranslationsForCurrentLines(lyricsTranslationLang)
-        } else if (!enabled) {
+        } else if (!anyTranslationEnabled) {
             translationJob?.cancel()
             isTranslatingLyrics = false
             for (i in lyricsLines.indices) {
@@ -1138,10 +1552,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
+    fun toggleLyricsTranslation(enabled: Boolean) {
+        isLyricsTranslationEnabled = enabled
+        playerPrefs.setLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.CENTRAL, enabled)
+        refreshTranslationState()
+    }
+
+    fun toggleFullScreenLyricsTranslation(enabled: Boolean) {
+        lyricsFullScreenTranslationEnabled = enabled
+        playerPrefs.setLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.FULLSCREEN, enabled)
+        refreshTranslationState()
+    }
+
+    fun toggleSidebarLyricsTranslation(enabled: Boolean) {
+        lyricsSidebarTranslationEnabled = enabled
+        playerPrefs.setLyricsTranslationEnabled(com.alananasss.kittytune.data.local.LyricsSurfaceMode.SIDEBAR, enabled)
+        refreshTranslationState()
+    }
+
     fun setLyricsTranslationLanguage(lang: String) {
         lyricsTranslationLang = lang
         playerPrefs.setLyricsTranslationLang(lang)
-        if (isLyricsTranslationEnabled && lyricsLines.isNotEmpty()) {
+        if (anyTranslationEnabled && lyricsLines.isNotEmpty()) {
             fetchTranslationsForCurrentLines(lang)
         }
     }
@@ -1213,10 +1645,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var currentLyricsSource by mutableStateOf<String?>(null)
         private set
 
+    var currentLyricsResultKey by mutableStateOf<String?>(null)
+        private set
+
     var lyricsFontSize by mutableFloatStateOf(playerPrefs.getLyricsFontSize())
     var lyricsFullScreenFontSize by mutableFloatStateOf(playerPrefs.getLyricsFullScreenFontSize())
     var lyricsSidebarFontSize by mutableFloatStateOf(playerPrefs.getLyricsSidebarFontSize())
     var lyricsAlignment by mutableStateOf(playerPrefs.getLyricsAlignment())
+    var lyricsCentralPosition by mutableStateOf(playerPrefs.getLyricsCentralPosition())
     var lyricsFullScreenAlignment by mutableStateOf(playerPrefs.getLyricsFullScreenAlignment())
     var lyricsSidebarAlignment by mutableStateOf(playerPrefs.getLyricsSidebarAlignment())
 
@@ -1548,7 +1984,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var preFadeVolume: Float? = null
 
     private var pendingSeekPosition: Long? = null
-    private var seekTargetPosition: Long = -1L
     private var lastSeekTimestamp: Long = 0L
     private var saveQueueJob: Job? = null
     private var progressUpdateJob: Job? = null
@@ -1562,12 +1997,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var queueChunkingJob: Job? = null
     private var trackInitJob: Job? = null
     private var playJob: Job? = null
+    private var preloadJob: Job? = null
     private var prefetchWarmJob: Job? = null
     private var discordJob: Job? = null
-    private var discordRpc: com.alananasss.kittytune.data.DiscordRPC? = null
+    private val discordRpc = DiscordRPC()
+    private var discordPresenceJob: Job? = null
+    private var discordBrowsingContext = com.alananasss.kittytune.data.discord.DiscordBrowsingContext(
+        com.alananasss.kittytune.data.discord.DiscordBrowsingKind.HOME
+    )
+    private var discordBrowsingStartSec: Long = System.currentTimeMillis() / 1_000L
+    internal val discordPresenceStatus get() = discordRpc.status
+    internal fun discordConnectionLog() = discordRpc.copyLog()
+    var showLiveListenDialog by mutableStateOf(false)
+    var pendingTogetherInviteCode by mutableStateOf<String?>(null)
     /** Consecutive engine failures on the current track, bounding the retry in onPlayerError. */
     private var consecutivePlayerErrors = 0
-    private var lastPlayerErrorTrackId: Long? = null
+    private var failedPlaybackKey: PlaybackTrackKey? = null
     private var mprisService: com.alananasss.kittytune.data.MprisService? = null
     private var windowsSmtcService: com.alananasss.kittytune.data.WindowsSmtcService? = null
     private var macNowPlayingService: MacNowPlayingService? = null
@@ -1578,7 +2023,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         const val TOGETHER_NAV_PREFIX = "together:"
 
         /** A listener further than this from the host's position is moved to it. */
-        private const val TOGETHER_MAX_DRIFT_MS = 2_000L
 
         private const val TRAILER_SONGS = 10
         private const val TRAILER_SNIPPET_MS = 20_000L
@@ -1613,9 +2057,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         private const val PLACEHOLDER_ARTWORK_PREFIX = "https://picsum.photos"
 
         /**
-         * Consecutive retries of one track after an engine error. Past this, the track is
-         * skipped instead of retried: a file that failed to open three times will not open
-         * on the fourth, and each attempt costs a fresh resolve plus several seconds.
+         * Retries for one selection after an engine error, before leaving the track paused.
          */
         private const val MAX_CONSECUTIVE_PLAYER_RETRIES = 3
 
@@ -1698,8 +2140,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             // baseline rather than a jump (issue #33).
             if (isPlayingState) listenSession?.onPlaying(currentPosition) else listenSession?.onPaused()
             if (isPlayingState) {
-                consecutivePlayerErrors = 0
-                lastPlayerErrorTrackId = null
                 if (MusicManager.playWhenReadyRequested) {
                     playWhenReady = true
                     startProgressUpdate()
@@ -1731,6 +2171,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             if (state == Player.STATE_BUFFERING) isLoading = true
 
             if (state == Player.STATE_ENDED) {
+                if (player.currentMediaItem?.track?.playbackKey() != currentTrack?.playbackKey()) return
                 SoundCloudTelemetryTracker.onTrackCompleted()
                 if (com.alananasss.kittytune.core.AppInstance.isShuttingDown) return
 
@@ -1760,52 +2201,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
 
         override fun onPlayerError(error: Throwable) {
-            println("Player error: ${error.message}")
-            MusicManager.cancelCrossfade()
+            val track = currentTrack ?: return
+            val index = currentQueueIndex
+            if (player.currentMediaItem?.track?.playbackKey() != track.playbackKey()) return
+            Logger.w("PlayerViewModel", "Playback error for ${track.id}: ${error.message}")
+            StreamResolver.evictStream(track)
 
-            currentTrack?.let { StreamResolver.evictStream(it.id) }
-
-            // The same dead file retried forever is the "Player error" spam every 2 s: an
-            // undecodable local file never heals, so consecutive failures on one track fall
-            // through to the skip below instead of retrying without end.
-            val failingId = currentTrack?.id
-            consecutivePlayerErrors =
-                if (failingId != null && failingId == lastPlayerErrorTrackId) consecutivePlayerErrors + 1
-                else 1
-            lastPlayerErrorTrackId = failingId
-
-            val msg = (error.message ?: "").lowercase()
-            val isRetryable = msg.contains("403") || msg.contains("401") ||
-                    msg.contains("network") || msg.contains("timeout") ||
-                    msg.contains("connection") || msg.contains("format")
-
-            if (isRetryable && consecutivePlayerErrors <= MAX_CONSECUTIVE_PLAYER_RETRIES) {
-                if (currentQueueIndex >= 0 && currentQueueIndex < _queue.size) {
-                    viewModelScope.launch {
-                        player.playWhenReady = false
-                        isLoading = true
-
-                        if (isActive) {
-                            playRobustly(
-                                index = currentQueueIndex,
-                                autoPlay = true,
-                                startPosition = currentPosition,
-                                allowSkipOnFailure = false
-                            )
-                        } else {
-                            isLoading = false
-                        }
-                    }
-                    return
-                }
-            }
-
-            isLoading = false
-            isPlaying = false
-            if (playJob?.isActive != true) {
-                if (!com.alananasss.kittytune.core.AppInstance.isShuttingDown) {
-                    playNext(manual = false, ignoreRepeatOne = true)
-                }
+            val message = error.message.orEmpty().lowercase()
+            val retryable = error is java.io.IOException || listOf(
+                "403", "401", "network", "timeout", "connection", "format"
+            ).any(message::contains)
+            if (retryable && MusicManager.playWhenReadyRequested &&
+                ++consecutivePlayerErrors <= MAX_CONSECUTIVE_PLAYER_RETRIES &&
+                _queue.getOrNull(index)?.playbackKey() == track.playbackKey()
+            ) {
+                playRobustly(index, startPosition = currentPosition)
+            } else {
+                reportPlaybackFailure(track)
             }
         }
 
@@ -1817,7 +2229,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             super.onPositionDiscontinuity(oldPosition, newPosition, reason)
 
             if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                isLocalSeekPending = player.isSeekPending
                 currentPosition = newPosition.positionMs
+                seekBarRevision++
 
                 saveStateAsync(saveQueue = false)
                 updateWindowsMedia()
@@ -1967,6 +2381,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         startTrimWatcher()
         com.alananasss.kittytune.utils.StartupTimeline.markOnce("player vm: observers")
         com.alananasss.kittytune.data.together.Together.start(this)
+        startDiscordPresence()
+        viewModelScope.launch {
+            combine(Together.active, Together.rooms) { code, rooms ->
+                val party = code?.takeIf { playerPrefs.getDiscordListenAlongEnabled() }
+                    ?.let { togetherDiscordParty(it, rooms[it], Together.memberId) }
+                code to party
+            }.distinctUntilChanged().drop(1).collect { updateDiscordPresence() }
+        }
         com.alananasss.kittytune.utils.StartupTimeline.markOnce("player vm: together")
 
         if (System.getProperty("os.name").lowercase().contains("win")) {
@@ -2134,7 +2556,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 val r = repeatMode
                 val q = _originalQueue.toList()
                 if (t != null && p > 0) {
-                    playerPrefs.savePlaybackState(t, p, q, c, s, r)
+                    val index = matchingQueueIndex(_queue, currentQueueIndex, q)
+                    playerPrefs.savePlaybackState(t, p, q, c, s, r, queueIndex = index)
                     com.alananasss.kittytune.core.Prefs.flush(force = true)
                 }
             })
@@ -2153,30 +2576,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
 
-    private fun initDiscordRpc() {
-        val token = playerPrefs.getDiscordToken()
-        val enabled = playerPrefs.getDiscordRpcEnabled()
-        if (enabled && !token.isNullOrEmpty()) {
-            if (discordRpc == null) {
-                try {
-                    discordRpc = com.alananasss.kittytune.data.DiscordRPC(token)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+    private fun startDiscordPresence() {
+        if (System.getProperty("kittytune.trainStartupCache") == "true") return
+        discordPresenceJob = viewModelScope.launch {
+            launch(Dispatchers.IO) { discordRpc.run(playerPrefs.discordRpcEnabledFlow()) }
+            launch {
+                combine(playerPrefs.discordSettingsFlow(), discordRpc.status, ::Pair)
+                    .collect { updateDiscordPresence() }
             }
-        } else {
-            closeDiscordRpc()
+            launch { discordRpc.avatar.collect { Together.discordAvatarUrl = it } }
         }
     }
 
-    fun closeDiscordRpc() {
+    internal fun stopDiscordPresence() {
+        discordPresenceJob?.cancel()
+        discordPresenceJob = null
         discordJob?.cancel()
         discordJob = null
-        try {
-            discordRpc?.closeRPC()
-        } catch (_: Exception) {
-        }
-        discordRpc = null
+        discordRpc.setActivity(null)
+        Together.discordAvatarUrl = null
     }
 
     private fun initMprisService() {
@@ -2192,14 +2610,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 onStop = { pause(); seekTo(0) },
                 onSeek = { seekTo(it) },
                 onVolume = { v -> updateVolume(v.toFloat()) },
-                onShuffle = { s -> if (s != shuffleEnabled) toggleShuffle() },
+                onShuffle = { s -> if (s != uiShuffleEnabled) toggleShuffle() },
                 onLoopStatus = { status ->
                     val target = when (status) {
                         com.alananasss.kittytune.data.MprisService.LoopStatus.None -> RepeatMode.NONE
                         com.alananasss.kittytune.data.MprisService.LoopStatus.Track -> RepeatMode.ONE
                         com.alananasss.kittytune.data.MprisService.LoopStatus.Playlist -> RepeatMode.ALL
                     }
-                    if (repeatMode != target) {
+                    if (uiRepeatMode != target && !routeRemote("repeat", when (target) {
+                            RepeatMode.NONE -> 0L
+                            RepeatMode.ALL -> 1L
+                            RepeatMode.ONE -> 2L
+                        })) {
                         repeatMode = target
                         applyRepeatMode()
                         saveStateAsync(saveQueue = false)
@@ -2250,15 +2672,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
-    fun updateMprisMedia(windowsPositionMs: Long = currentPosition) {
+    private fun updateMprisPlayback() {
         initMprisService()
         mprisService?.let { service ->
-            service.updateRate(effectsState.speed.toDouble())
-            service.updateMedia(currentTrack, isPlaying, currentPosition, duration.takeIf { it > 0L })
-            service.updateVolume(volume.toDouble())
-            service.updateShuffle(shuffleEnabled)
-            service.updateLoopStatus(repeatMode.toMprisLoopStatus())
+            val peer = remotePeer
+            val speed = if (isRemotePlayback) peer?.snapshot?.playbackSpeed ?: 1f else effectsState.speed
+            service.updateRate(speed.toDouble())
+            service.updateMedia(
+                uiCurrentTrack,
+                if (isRemotePlayback) peer?.isPlaying == true else isPlaying,
+                if (isRemotePlayback) peer?.position() ?: 0L else currentPosition,
+                uiDuration.takeIf { it > 0L },
+            )
+            service.updateVolume(uiVolume.toDouble())
+            service.updateShuffle(uiShuffleEnabled)
+            service.updateLoopStatus(uiRepeatMode.toMprisLoopStatus())
         }
+    }
+
+    fun updateMprisMedia(windowsPositionMs: Long = currentPosition) {
+        updateMprisPlayback()
 
         initWindowsSmtcService()
         updateWindowsMedia(windowsPositionMs)
@@ -2273,30 +2706,98 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         windowsSmtcService?.updateMedia(currentTrack, isPlaying, positionMs, duration, effectsState.speed, periodic)
     }
 
-    fun updateDiscordPresence() {
-        val track = currentTrack
-        val token = playerPrefs.getDiscordToken()
-        val enabled = playerPrefs.getDiscordRpcEnabled()
+    fun startLiveListenAlong(lockControls: Boolean? = null): String {
+        val current = currentTrack?.let { listOf(com.alananasss.kittytune.data.together.SharedTrack.of(it)) }.orEmpty()
+        val seeds = current + sharedUpcoming()
+        val code = com.alananasss.kittytune.data.together.Together.startLiveBroadcast(
+            seedTracks = seeds,
+            lockControls = lockControls,
+        )
+        updateDiscordPresence()
+        return code
+    }
 
-        if (enabled && !token.isNullOrEmpty() && track != null) {
-            initDiscordRpc()
-            val contextText = currentContext?.displayText
-            val playing = isPlaying
-            val pos = currentPosition
-            val effectiveDuration = duration.takeIf { it > 0L } ?: track.effectiveFullDurationMs ?: track.durationMs ?: 0L
-            discordJob?.cancel()
-            discordJob = viewModelScope.launch(Dispatchers.IO) {
+    internal fun updateDiscordBrowsingContext(
+        kind: com.alananasss.kittytune.data.discord.DiscordBrowsingKind,
+        detail: String? = null,
+    ) {
+        val next = com.alananasss.kittytune.data.discord.DiscordBrowsingContext(kind, detail)
+        if (next == discordBrowsingContext) return
+        if (next.kind != discordBrowsingContext.kind) {
+            discordBrowsingStartSec = System.currentTimeMillis() / 1_000L
+        }
+        discordBrowsingContext = next
+        updateDiscordPresence()
+    }
+
+    fun updateDiscordPresence() {
+        if (discordPresenceJob == null) return
+        val track = currentTrack
+        discordJob?.cancel()
+        if (!playerPrefs.getDiscordRpcEnabled()) {
+            discordRpc.setActivity(null)
+            return
+        }
+        val showSong = playerPrefs.getDiscordShowSong()
+        val showBrowsing = playerPrefs.getDiscordShowBrowsing()
+        val hidePaused = playerPrefs.getDiscordHidePaused()
+        val showTimestamps = playerPrefs.getDiscordShowTimestamps()
+        val mode = playerPrefs.getDiscordStatusDisplay()
+
+        if (track != null && isPlaying && playerPrefs.getDiscordAutoLiveEnabled() &&
+            discordRpc.status.value == DiscordPresenceStatus.READY && Together.active.value == null
+        ) {
+            startLiveListenAlong()
+            return
+        }
+
+        val showingTrack = track != null && (isPlaying || !showBrowsing) && showSong
+        if (showingTrack && track != null) {
+            if (!isPlaying && hidePaused) {
+                discordRpc.setActivity(null)
+                return
+            }
+            // Debounce playback/seek bursts and sample the final position once the player settles.
+            discordJob = viewModelScope.launch {
                 delay(500.milliseconds)
-                try {
-                    discordRpc?.updatePresence(track, contextText, playing, pos, effectiveDuration)
-                } catch (e: Exception) {
-                    if (e !is kotlinx.coroutines.CancellationException) {
-                        e.printStackTrace()
-                    }
+                val effectiveDuration = duration.takeIf { it > 0L } ?: track.effectiveFullDurationMs ?: 0L
+                val liveCode = Together.active.value?.takeIf { playerPrefs.getDiscordListenAlongEnabled() }
+                val fxSummary = if (playerPrefs.getDiscordShowEffects()) {
+                    com.alananasss.kittytune.data.discord.summarizeDiscordEffects(effectsState, equalizerState)
+                } else {
+                    null
                 }
+                discordRpc.setActivity(discordActivity(
+                    track = track,
+                    contextName = currentContext?.displayText,
+                    isPlaying = isPlaying,
+                    positionMs = currentPosition,
+                    durationMs = effectiveDuration,
+                    mode = mode,
+                    liveInviteUrl = liveCode?.let(TogetherLinks::inviteUrl),
+                    party = liveCode?.let { togetherDiscordParty(it, Together.rooms.value[it], Together.memberId) },
+                    showCover = playerPrefs.getDiscordShowCover(),
+                    showTimestamps = showTimestamps,
+                    showLinks = playerPrefs.getDiscordShowLinks(),
+                    titleParsing = playerPrefs.getDiscordTitleParsing(),
+                    effectsSummary = fxSummary,
+                ))
+            }
+        } else if (showBrowsing) {
+            discordJob = viewModelScope.launch {
+                delay(300.milliseconds)
+                discordRpc.setActivity(
+                    com.alananasss.kittytune.data.discord.discordBrowsingActivity(
+                        context = discordBrowsingContext,
+                        mode = mode,
+                        showSearchQuery = playerPrefs.getDiscordShowSearchQuery(),
+                        showTimestamps = showTimestamps,
+                        sessionStartSec = discordBrowsingStartSec,
+                    )
+                )
             }
         } else {
-            closeDiscordRpc()
+            discordRpc.setActivity(null)
         }
     }
 
@@ -2304,7 +2805,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         remoteTicker?.cancel()
         remoteVolumeJob?.cancel()
         super.onCleared()
-        closeDiscordRpc()
+        stopDiscordPresence()
         try {
             mprisService?.close()
         } catch (_: Exception) {
@@ -2347,7 +2848,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
             if (lastTrack != null) {
                 isLiked = LikeRepository.isTrackLiked(lastTrack.id)
-                currentQueueIndex = _queue.indexOfFirst { it.id == lastTrack.id }.coerceAtLeast(0)
+                currentQueueIndex = resolveQueueIndex(_queue, lastTrack.id, playerPrefs.getLastQueueIndex()).coerceAtLeast(0)
             }
             if (shuffleEnabled && _queue.size > 1) {
                 applyShuffle(currentQueueIndex)
@@ -2409,6 +2910,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     fun updateLyricsAlignment(alignment: LyricsAlignment) {
         lyricsAlignment = alignment
         playerPrefs.setLyricsAlignment(alignment)
+    }
+
+    fun updateLyricsCentralPosition(position: LyricsAlignment) {
+        lyricsCentralPosition = position
+        playerPrefs.setLyricsCentralPosition(position)
     }
 
     fun updateLyricsFullScreenAlignment(alignment: LyricsAlignment) {
@@ -2507,8 +3013,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private fun currentLyricsVariant() = LyricsVariant(
         providerPreference = lyricsProvider.name,
         translationLang =
-            if (playerPrefs.getLyricsTranslationEnabled()) playerPrefs.getLyricsTranslationLang() else null,
-        romanized = isRomanizationEnabled,
+            if (anyTranslationEnabled) playerPrefs.getLyricsTranslationLang() else null,
+        romanized = anyRomanizationEnabled,
     )
 
     /** A resolved lookup, ready either to be shown or to be parked in the cache. */
@@ -2590,6 +3096,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             lyricSearchTrackId = null
         }
         currentLyricsSource = null
+        currentLyricsResultKey = null
 
         lyricsJob = viewModelScope.launch(Dispatchers.IO) {
             // A previously chosen manual search result wins over automatic matching.
@@ -2702,7 +3209,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val target = LyricsMatcher.Target(
             title = songTitle,
             artist = artist,
-            durationMs = track.durationMs ?: 0L,
+            durationMs = track.effectiveFullDurationMs ?: 0L,
             alternativeArtists = listOfNotNull(track.displayArtist, track.user?.username).filter { it.isNotBlank() },
         )
         val hit = com.alananasss.kittytune.data.network.GeniusClient.search("$songTitle $artist".trim())
@@ -2732,7 +3239,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         if (localTrack.localAudioPath.isEmpty()) return null
         val raw = LyricsUtils.extractLocalLyrics(localTrack.localAudioPath)
         if (raw.isNullOrBlank()) return null
-        val trackDurationMs = track.durationMs ?: 0L
+        val trackDurationMs = track.effectiveFullDurationMs ?: 0L
         val parsed = LyricsUtils.parseLyricsContent(raw, trackDurationMs)
         // Embedded TTML that failed to parse must not be shown as raw tags; let the online
         // providers try instead.
@@ -2837,7 +3344,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val target = LyricsMatcher.Target(
             title = parsedTitle.ifBlank { track.title ?: "" },
             artist = parsedArtist.ifBlank { effectiveArtist },
-            durationMs = track.durationMs ?: 0L,
+            durationMs = track.effectiveFullDurationMs ?: 0L,
             alternativeTitles = (
                 listOfNotNull(track.title, parsedTitle, track.title?.let { cleanTitleNoise(it) }) +
                     LyricsMatcher.titleParts(parsedTitle)
@@ -2849,7 +3356,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 track.user?.username,
             ).filter { it.isNotBlank() }.distinct(),
         )
-        val trackDurationMs = track.durationMs ?: 0L
+        val trackDurationMs = target.durationMs
         val orderedProviders = playerPrefs.getLyricsProviderOrder()
             .filter { playerPrefs.getLyricsProviderEnabled(it) }
             .ifEmpty { DefaultLyricsProviderOrder }
@@ -2888,6 +3395,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     ?.let { respelled ->
                         searchLrcLibCandidates(respelled, target, trackDurationMs).filter { it.isUsable }.maxByOrNull { it.rank }
                     }
+            }
+            PreferredLyricsProvider.SIMPMUSIC -> {
+                val results = ManualLyricsSearch.searchSimpMusic("${target.title} ${target.artist}", trackDurationMs, target)
+                ManualLyricsSearch.merge(emptyList(), results, target).firstOrNull()?.let { result ->
+                    val raw = requireNotNull(result.rawContent)
+                    val lines = LyricsUtils.parseLyricsContent(raw, trackDurationMs)
+                    LyricsCandidate(
+                        lines = lines,
+                        plain = raw.takeIf { lines.isEmpty() },
+                        provider = providerId.name,
+                        matchScore = LyricsMatcher.score(result.name, result.artistName, result.durationSec, target),
+                        titleSimilarity = LyricsMatcher.titleSimilarity(result.name, target),
+                    )
+                } ?: searchGenericProviderCandidate(
+                    providerId, target, trackDurationMs, track.id.toString(), track.publisherMetadata?.albumTitle,
+                )
             }
             PreferredLyricsProvider.GENIUS -> {
                 null
@@ -2971,21 +3494,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     (altTitle != null && LyricsMatcher.isAcceptable(altTitle, result.artistName, target))
                 if (!isAcceptable) return@mapNotNull null
 
-                val fileLines = result.lyricsfile
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { LyricsUtils.parseLyricsContent(it, trackDurationMs) }
-                    .orEmpty()
-                val synced = result.syncedLyrics
-                val lines = if (fileLines.isEmpty() && !synced.isNullOrBlank()) {
-                    LyricsUtils.parseLyricsContent(synced, trackDurationMs)
-                } else {
-                    fileLines
-                }
-                val plain = result.plainLyrics
-                    ?: result.lyricsfile?.let { LyricsUtils.extractPlainLyricsFromYaml(it) }
+                val parsed = LyricsUtils.parseLrcLibPayload(
+                    syncedLyrics = result.syncedLyrics,
+                    lyricsfile = result.lyricsfile,
+                    plainLyrics = result.plainLyrics,
+                    totalDurationMs = trackDurationMs,
+                )
                 LyricsCandidate(
-                    lines = lines,
-                    plain = plain,
+                    lines = parsed.lines,
+                    plain = parsed.plain,
                     provider = "LRCLIB",
                     matchScore = LyricsMatcher.score(candTitle, result.artistName, result.duration, target),
                     titleSimilarity = titleSim,
@@ -3181,22 +3698,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     private suspend fun processLyricsResponse(response: LrcLibResponse?, trackDuration: Long) {
-        val fileLines = response?.lyricsfile?.takeIf { it.isNotBlank() }?.let { LyricsUtils.parseLyricsContent(it, trackDuration) }.orEmpty()
-        val synced = response?.syncedLyrics
-        val resultLines = when {
-            response == null -> emptyList()
-            fileLines.isNotEmpty() -> fileLines
-            !synced.isNullOrBlank() -> LyricsUtils.parseLyricsContent(synced, trackDuration)
-            else -> emptyList()
+        val parsed = if (response != null) {
+            LyricsUtils.parseLrcLibPayload(
+                syncedLyrics = response.syncedLyrics,
+                lyricsfile = response.lyricsfile,
+                plainLyrics = response.plainLyrics,
+                totalDurationMs = trackDuration,
+            )
+        } else {
+            LyricsUtils.ParsedLrcLibLyrics(emptyList(), null, null)
         }
+        val resultLines = parsed.lines
 
         withContext(Dispatchers.Main) {
             lyricsLines.clear()
             lyricsLines.addAll(resultLines)
 
-            val plain = response?.plainLyrics
-                ?: response?.lyricsfile?.let { LyricsUtils.extractPlainLyricsFromYaml(it) }
-            rawPlainLyrics = (plain ?: if (resultLines.isNotEmpty()) {
+            rawPlainLyrics = (parsed.plain ?: if (resultLines.isNotEmpty()) {
                 resultLines.joinToString("\n") { it.text }
             } else {
                 response?.syncedLyrics
@@ -3263,7 +3781,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             title = track.title.orEmpty(),
             artist = effectiveArtist.trim(),
             album = track.publisherMetadata?.albumTitle,
-            durationMs = track.durationMs ?: 0L,
+            durationMs = track.effectiveFullDurationMs ?: 0L,
         )
         val (parsedArtist, parsedTitle) = parseArtistAndTitle(track.title ?: "", effectiveArtist)
         val target = LyricsMatcher.Target(
@@ -3276,6 +3794,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         manualLyricSearchJob = viewModelScope.launch {
             PaxsenixClient.setApiKey(playerPrefs.getPaxsenixApiKey())
+            val merger = ProgressiveLyricsMerger()
             try {
                 supervisorScope {
                     sources.forEach { source ->
@@ -3284,11 +3803,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                                 ManualLyricsSearch.search(source, query, searchTrack)
                             }.orEmpty()
                             withContext(Dispatchers.Main) {
-                                if (generation != manualSearchGeneration) return@withContext
-                                val merged = ManualLyricsSearch.merge(unifiedLyricSearchResults.toList(), found, target)
-                                unifiedLyricSearchResults.clear()
-                                unifiedLyricSearchResults.addAll(merged)
-                                pendingLyricSources.remove(source)
+                                merger.merge(
+                                    incoming = found,
+                                    target = target,
+                                    current = { unifiedLyricSearchResults.toList() },
+                                    activeKey = { currentLyricsResultKey },
+                                    isCurrent = { generation == manualSearchGeneration },
+                                ) { merged ->
+                                    unifiedLyricSearchResults.clear()
+                                    unifiedLyricSearchResults.addAll(merged)
+                                    pendingLyricSources.remove(source)
+                                }
                             }
                         }
                     }
@@ -3347,7 +3872,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             var finalPlain: String? = null
 
             if (result.rawContent != null) {
-                finalLines = LyricsUtils.parseLyricsContent(result.rawContent, duration)
+                val parsedLines = LyricsUtils.parseLyricsContent(result.rawContent, duration)
+                finalLines = if (result.provider.equals("LRCLIB", ignoreCase = true)) {
+                    LyricsUtils.stripWordTimings(parsedLines)
+                } else {
+                    parsedLines
+                }
                 if (finalLines.isEmpty()) {
                     finalPlain = LyricsUtils.extractPlainLyricsFromYaml(result.rawContent)
                         ?: result.rawContent.takeUnless {
@@ -3359,16 +3889,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     "LRCLIB" -> {
                         try {
                             val lrcData = LrcLibClient.api.getLyricsById(result.id.toLong())
-                            val fileLines = lrcData.lyricsfile?.takeIf { it.isNotBlank() }?.let { LyricsUtils.parseLyricsContent(it, duration) }.orEmpty()
-                            val synced = lrcData.syncedLyrics
-                            val lines = if (fileLines.isEmpty() && !synced.isNullOrBlank()) {
-                                LyricsUtils.parseLyricsContent(synced, duration)
-                            } else {
-                                fileLines
-                            }
-                            finalLines = lines
-                            finalPlain = lrcData.plainLyrics
-                                ?: lrcData.lyricsfile?.let { LyricsUtils.extractPlainLyricsFromYaml(it) }
+                            val parsed = LyricsUtils.parseLrcLibPayload(
+                                syncedLyrics = lrcData.syncedLyrics,
+                                lyricsfile = lrcData.lyricsfile,
+                                plainLyrics = lrcData.plainLyrics,
+                                totalDurationMs = duration,
+                            )
+                            finalLines = parsed.lines
+                            finalPlain = parsed.plain
                         } catch (e: Exception) {
                             e.printStackTrace()
                         }
@@ -3381,10 +3909,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
                     "MUSIXMATCH" -> {
                         val targetLang =
-                            if (playerPrefs.getLyricsTranslationEnabled()) playerPrefs.getLyricsTranslationLang() else null
+                            if (anyTranslationEnabled) playerPrefs.getLyricsTranslationLang() else null
                         lastFetchedMxmTrackId = result.id.toLongOrNull()
                         val data =
-                            MusixmatchClient.getLyricsData(result.id.toLong(), duration, targetLang, isRomanizationEnabled)
+                            MusixmatchClient.getLyricsData(result.id.toLong(), duration, targetLang, anyRomanizationEnabled)
                         finalLines = data.first
                         finalPlain = data.second
                     }
@@ -3433,6 +3961,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 isLyricsLoading = false
                 isSearchingLyrics = false
                 currentLyricsSource = result.provider.takeIf { finalLines.isNotEmpty() || !finalPlain.isNullOrBlank() }
+                currentLyricsResultKey = result.key.takeIf { finalLines.isNotEmpty() || !finalPlain.isNullOrBlank() }
             }
 
             // Remember the manual pick for the current track (issue #27), and drop the cached
@@ -3529,65 +4058,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         showMenuSheet = false
     }
 
-    fun openTrackDetails(targetTrack: Track? = null) {
-        val target = targetTrack ?: selectedTrackForSheet ?: trackForMenu ?: currentTrack ?: return
-        selectedTrackForSheet = target
-
-        if (target.id < 0) {
-            activateLocalDetailsMode(target)
-            return
-        }
-
+    fun openTrackDetails(target: Track) {
         viewModelScope.launch {
-            val localTrack = DownloadManager.getLocalTrack(target.id)
-            val isDownloaded = localTrack != null && localTrack.localAudioPath.isNotEmpty()
-
-            if (isDownloaded) {
-                activateLocalDetailsMode(target)
-            } else {
-                var isContextLocal = false
-                if (menuContextPlaylistId != null) {
-                    if (menuContextPlaylistId == -2L) {
-                        isContextLocal = true
-                    }
-                } else if (target.id == currentTrack?.id) {
-                    val navId = currentContext?.navigationId
-                    if (navId == "downloads" || navId?.startsWith("local_playlist:") == true) {
-                        isContextLocal = true
-                    }
-                }
-
-                if (isContextLocal) {
-                    activateLocalDetailsMode(target)
-                } else {
-                    isLocalDetailsMode = false
-                    localFilePathForDetails = null
-                    showMenuSheet = false
-                    showDetailsSheet = false
-                    navigateToTrackDetails(target.id)
-
-                    if (target.source == "soundcloud" && target.id > 0 && (target.user?.id == 0L || target.playbackCount == 0)) {
-                        try {
-                            val fullTracks = api.getTracksByIds(target.id.toString())
-                            val fullTrack = fullTracks.firstOrNull()
-                            if (fullTrack != null) {
-                                selectedTrackForSheet = fullTrack
-                            }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                }
+            val isLocalFile = target.source == "local" || target.id < 0
+            val isOnline = com.alananasss.kittytune.utils.NetworkUtils.isInternetAvailable()
+            if (!isLocalFile && isOnline) {
+                navigateToTrackDetails(target.id)
+                return@launch
             }
-        }
-    }
+            if (!isLocalFile && DownloadManager.getLocalTrack(target.id)?.localAudioPath.isNullOrEmpty()) {
+                showTrackActionOfflineDialog = true
+                return@launch
+            }
 
-    private fun activateLocalDetailsMode(target: Track) {
-        isLocalDetailsMode = true
-        viewModelScope.launch {
-            val localTrack = DownloadManager.getLocalTrack(target.id)
-            val prefix = str("prefix_local_file_marker")
-            localFilePathForDetails = localTrack?.localAudioPath ?: target.description?.removePrefix(prefix)
+            selectedTrackForSheet = target
             showMenuSheet = false
             showDetailsSheet = true
         }
@@ -3671,34 +4155,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     /** True when the track comes from the Spotify catalog (metadata-only source). */
-    fun isSpotifyTrack(track: Track?): Boolean {
-        if (track == null) return false
-        return track.source == "spotify"
-            || track.user?.urn?.startsWith("spotify") == true
-            || track.permalinkUrl?.contains("open.spotify.com") == true
-    }
+    fun isSpotifyTrack(track: Track?): Boolean = track?.source == "spotify" || track?.spotifyCatalogTrackId() != null
 
-    /**
-     * Best-effort extraction of the Spotify base62 id from any track form:
-     * permalink, share URL or artist URN. Only meaningful for catalog tracks.
-     */
-    fun getSpotifyTrackId(track: Track?): String? {
-        if (!isSpotifyTrack(track)) return null
-        val t = track ?: return null
-
-        // Catalog tracks carry the raw base62 id as permalink.
-        t.permalink?.takeIf { it.isNotBlank() && !it.contains('/') && !it.contains(':') && !it.contains('.') }
-            ?.let { return it }
-
-        t.permalinkUrl?.takeIf { it.contains("/track/") || it.startsWith("spotify") }
-            ?.let { return com.alananasss.kittytune.data.spotify.SpotifyRepository.extractId(it).ifBlank { null } }
-
-        // Last resort: the synthetic user URN (spotify:artist:<id>).
-        t.user?.urn?.takeIf { it.startsWith("spotify") }
-            ?.let { return com.alananasss.kittytune.data.spotify.SpotifyRepository.extractId(it).ifBlank { null } }
-
-        return null
-    }
+    fun getSpotifyTrackId(track: Track?): String? = track?.spotifyCatalogTrackId()
 
     /** Resolves the primary Spotify artist id of a catalog track, if any. */
     fun getSpotifyTrackArtistId(track: Track?): String? {
@@ -3749,18 +4208,32 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      * catalog artist it navigates directly, with several ones it opens the
      * selection dialog (same behavior as the Android player).
      */
-    fun navigateToTrackArtist(track: Track?) {
+    fun navigateToTrackArtist(
+        track: Track?,
+        artist: com.alananasss.kittytune.data.spotify.SpotifyArtistRef? = null
+    ) {
         if (track == null) return
+        if (artist != null) {
+            navigateToCreditedArtist(artist)
+            return
+        }
         val artists = navigableArtists(track.artists)
         when {
             artists.size > 1 -> openSelectArtistDialog(artists, track)
-            artists.size == 1 -> navigateToSpotifyArtist(artists.first().id)
+            artists.size == 1 -> navigateToCreditedArtist(artists.first())
             isSpotifyTrack(track) -> {
                 val fallbackId = getSpotifyTrackArtistId(track)
                 if (!fallbackId.isNullOrBlank()) navigateToSpotifyArtist(fallbackId)
                 else track.user?.id?.takeIf { it > 0 }?.let { navigateToArtist(it) }
             }
-            else -> track.user?.id?.takeIf { it > 0 }?.let { navigateToArtist(it) }
+            else -> {
+                val userId = track.user?.id
+                if (userId != null && userId > 0) {
+                    navigateToArtist(userId)
+                } else if (track.displayArtist.isNotBlank()) {
+                    resolveAndNavigateToArtist(track.displayArtist)
+                }
+            }
         }
     }
 
@@ -3776,7 +4249,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val navigable = navigableArtists(artists)
         when {
             navigable.size > 1 -> openSelectArtistDialog(navigable, null)
-            navigable.size == 1 -> navigateToSpotifyArtist(navigable.first().id)
+            navigable.size == 1 -> navigateToCreditedArtist(navigable.first())
             else -> fallbackUserId?.takeIf { it > 0 }?.let { navigateToArtist(it) }
         }
     }
@@ -3798,7 +4271,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private fun navigableArtists(
         artists: List<com.alananasss.kittytune.data.spotify.SpotifyArtistRef>?
     ): List<com.alananasss.kittytune.data.spotify.SpotifyArtistRef> =
-        artists.orEmpty().filter { it.id.isNotBlank() }.distinctBy { it.id.ifBlank { it.name } }
+        artists.orEmpty()
+            .filter { it.id.isNotBlank() || !it.uri.isNullOrBlank() }
+            .distinctBy { it.id.ifBlank { it.uri.orEmpty() } }
+
+    fun navigateToCreditedArtist(artist: com.alananasss.kittytune.data.spotify.SpotifyArtistRef) {
+        val id = com.alananasss.kittytune.data.spotify.SpotifyRepository.extractId(artist.id.ifBlank { artist.uri.orEmpty() })
+        navigateToSpotifyArtist(id)
+    }
 
     fun dismissSelectArtistDialog() {
         showSelectArtistDialog = false
@@ -4100,23 +4580,40 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         profileJob?.cancel()
         currentUser = null
         currentUserId = 0L
+        com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl = null
         SoundCloudTelemetryTracker.updateCurrentUserId(0L)
         fetchUserProfile()
     }
 
     fun fetchUserProfile() {
-        if (tokenManager.isGuestMode() || tokenManager.getAccessToken().isNullOrEmpty()) return
+        if (tokenManager.isGuestMode() || tokenManager.getAccessToken().isNullOrEmpty()) {
+            com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl = null
+            return
+        }
+
+        tokenManager.activeAccountAvatarUrl()?.let { savedAvatar ->
+            if (com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl.isNullOrBlank()) {
+                com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl = savedAvatar
+            }
+        }
+        val activeId = tokenManager.activeAccountId()
+        if (activeId != 0L) {
+            tokenManager.accounts.value.firstOrNull { it.id == activeId }?.username?.takeIf { it.isNotBlank() }?.let {
+                com.alananasss.kittytune.data.together.Together.defaultName = it
+            }
+        }
 
         val sessionToken = tokenManager.getAccessToken()
         profileJob?.cancel()
         profileJob = viewModelScope.launch {
             try {
                 val me = api.getMe()
-                if (tokenManager.getAccessToken() != sessionToken) return@launch
+                if (tokenManager.isGuestMode() || tokenManager.getAccessToken() != sessionToken) return@launch
                 currentUserId = me.id
                 currentUser = me
                 tokenManager.rememberActiveAccount(me.id, me.username.orEmpty(), me.avatarUrl)
                 me.username?.let { com.alananasss.kittytune.data.together.Together.defaultName = it }
+                com.alananasss.kittytune.data.together.Together.soundCloudAvatarUrl = me.avatarUrl
                 SoundCloudTelemetryTracker.updateCurrentUserId(me.id)
                 com.alananasss.kittytune.data.RepostRepository.refreshReposts()
             } catch (_: Exception) {
@@ -4193,26 +4690,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         /** False for a stream whose order is the point, like My Wave: shuffle mode leaves it as it is. */
         respectShuffle: Boolean = true,
         autoPlay: Boolean = true,
+        startAtPositionMs: Long? = null,
     ) {
         if (tracks.isEmpty()) return
         // Apply the current master's content filter before sending a remote queue as well.
-        val cleanTracks = com.alananasss.kittytune.data.BlockManager.filterBlocked(tracks)
+        val cleanTracks = BlockManager.filterBlocked(tracks).map { it.copy() }
         if (cleanTracks.isEmpty()) return
-        val targetTrack = tracks.getOrNull(startIndex)
-        val effectiveStartIndex = cleanTracks.indexOfFirst { it.id == targetTrack?.id }
+        val effectiveStartIndex = filteredQueueIndex(tracks, startIndex) { !BlockManager.isBlocked(it) }
             .takeIf { it != -1 } ?: (if (startIndex in cleanTracks.indices) startIndex else 0)
         if (!applyingConnectCommand && !applyingTogether && autoPlay && ConnectManager.selectedDevice.value != null) {
             val index = effectiveStartIndex
             val start = if (cleanTracks.size > 500) (index - 250).coerceIn(0, cleanTracks.size - 500) else 0
             val state = PlaybackSnapshot(SyncLog.deviceId, System.currentTimeMillis(), cleanTracks.drop(start).take(500),
-                index - start, pendingSeekPosition ?: 0L, true, false, uiRepeatMode.name)
+                index - start, startAtPositionMs ?: pendingSeekPosition ?: 0L, true, false, uiRepeatMode.name)
             ConnectManager.command(ConnectManager.selectedDevice.value!!, "transfer", state = state)
             pendingSeekPosition = null
             return
         }
 
-        // Playing something of one's own leaves the shared playlist; the others carry on without us.
-        if (!applyingTogether && context?.navigationId?.startsWith(TOGETHER_NAV_PREFIX) != true) {
+        // Playing something of one's own leaves the shared playlist when following someone else;
+        // when we are hosting a live session, keep broadcasting the newly selected track/queue.
+        val activeTogetherCode = com.alananasss.kittytune.data.together.Together.active.value
+        val isHostingTogether = activeTogetherCode != null &&
+            com.alananasss.kittytune.data.together.Together.isHostOf(activeTogetherCode)
+        if (!applyingTogether && !isHostingTogether && context?.navigationId?.startsWith(TOGETHER_NAV_PREFIX) != true) {
             com.alananasss.kittytune.data.together.Together.stopListening()
         }
         SyncPlayback.claimLocal()
@@ -4240,10 +4741,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             // when played from any context (search, playlist, album) — only the context itself
             // was recorded (line ~3956), leaving the "Listening History" tab empty. Station/yt_radio
             // exclusion is already handled inside playTrackAtIndex (line ~4085).
-            playTrackAtIndex(0, addToHistory = true, autoPlay = autoPlay)
+            playTrackAtIndex(0, addToHistory = true, autoPlay = autoPlay, startAtPositionMs = startAtPositionMs)
         } else {
             _queue.addAll(cleanTracks)
-            playTrackAtIndex(effectiveStartIndex, addToHistory = true, autoPlay = autoPlay)
+            playTrackAtIndex(effectiveStartIndex, addToHistory = true, autoPlay = autoPlay, startAtPositionMs = startAtPositionMs)
         }
 
         updateQueueState(); saveStateAsync(saveQueue = true)
@@ -4332,7 +4833,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             val cleanTracks = com.alananasss.kittytune.data.BlockManager.filterBlocked(tracks)
             if (cleanTracks.isEmpty()) return@launch
             val context = com.alananasss.kittytune.data.QueueHistoryRepository.deserializeContext(entry.contextJson)
-            val targetIndex = entry.currentIndex.coerceIn(0, cleanTracks.lastIndex)
+            val targetIndex = filteredQueueIndex(tracks, entry.currentIndex) { !BlockManager.isBlocked(it) }
+                .takeIf { it >= 0 } ?: entry.currentIndex.coerceIn(0, cleanTracks.lastIndex)
             val targetPosition = entry.currentPositionMs
 
             withContext(Dispatchers.Main) {
@@ -4398,7 +4900,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
-    private fun playTrackAtIndex(index: Int, addToHistory: Boolean = true, isCrossfade: Boolean = false, autoPlay: Boolean = true) {
+    /** Selects a swallowed cover in the existing queue. The game can restore its playlist if needed. */
+    internal fun playTrackInQueue(track: Track, startAtPositionMs: Long): Boolean {
+        if (!applyingConnectCommand && !applyingTogether && ConnectManager.selectedDevice.value != null) return false
+        val key = track.playbackKey()
+        val index = _queue.indexOfFirst { it.playbackKey() == key }
+        if (index < 0 || com.alananasss.kittytune.data.BlockManager.isBlocked(_queue[index])) return false
+        playTrackAtIndex(index, startAtPositionMs = startAtPositionMs)
+        return true
+    }
+
+    private fun playTrackAtIndex(
+        index: Int,
+        addToHistory: Boolean = true,
+        isCrossfade: Boolean = false,
+        autoPlay: Boolean = true,
+        startAtPositionMs: Long? = null,
+    ) {
         if (index < 0 || index >= _queue.size) {
             MusicManager.cancelCrossfade()
             currentContext = null; return
@@ -4411,10 +4929,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             playTrackAtIndex(index, addToHistory, isCrossfade, autoPlay)
             return
         }
+        if (startAtPositionMs != null) pendingSeekPosition = null
+        val startPosition = startAtPositionMs ?: 0L
+        preloadJob?.cancel()
         currentQueueIndex = index
         val trackToPlay = _queue[index]
+        consecutivePlayerErrors = 0
+        failedPlaybackKey = null
 
-        val canCrossfade = isCrossfade && MusicManager.isPrebuffered(trackToPlay.id)
+        val canCrossfade = isCrossfade && MusicManager.isPrebuffered(trackToPlay)
         if (!canCrossfade) {
             MusicManager.cancelCrossfade()
             MusicManager.stop()
@@ -4426,8 +4949,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         playWhenReady = autoPlay
         MusicManager.playWhenReadyRequested = autoPlay
         MusicManager.isLoadingTrack = true
-        isLoading = true; duration = trackToPlay.effectiveFullDurationMs ?: trackToPlay.durationMs ?: 0L; currentPosition = 0L
-        beginListenSession(trackToPlay)
+        isLoading = true; duration = trackToPlay.effectiveFullDurationMs ?: trackToPlay.durationMs ?: 0L; currentPosition = startPosition
+        beginListenSession(trackToPlay, startPosition)
         // Alongside the session rather than anywhere else, so "played" means the same to the queue as
         // it does to the statistics.
         playedTrackIds = playedTrackIds + trackToPlay.id
@@ -4438,7 +4961,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         currentTrack = trackToPlay; MusicManager.currentTrack = trackToPlay
         currentStreamSource = trackToPlay.source
 
-        playRobustly(index, autoPlay = autoPlay, isCrossfade = isCrossfade)
+        playRobustly(index, autoPlay = autoPlay, startPosition = startPosition, isCrossfade = isCrossfade)
         refillWaveIfLow()
         togetherNextOffset = 0
         com.alananasss.kittytune.data.together.Together.onHostPlaybackChanged()
@@ -4449,14 +4972,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
         trackInitJob?.cancel()
         trackInitJob = viewModelScope.launch {
+            val selectedKey = trackToPlay.playbackKey()
             var finalTrack = trackToPlay
-            if (finalTrack.source == "soundcloud" && trackToPlay.id > 0 && (trackToPlay.user?.id == 0L || trackToPlay.media == null || trackToPlay.playbackCount == 0)) {
+            val (isDownloaded, artwork) = withContext(Dispatchers.IO) {
+                val saved = findLocalTrack(trackToPlay)
+                (saved?.localAudioPath?.isNotEmpty() == true) to saved?.savedArtworkUri()
+            }
+            if (!isDownloaded && selectedKey.source == "soundcloud" && trackToPlay.id > 0 &&
+                (trackToPlay.user?.id == 0L || trackToPlay.media == null || trackToPlay.playbackCount == 0)
+            ) {
                 try {
                     val fullTrackList = api.getTracksByIds(trackToPlay.id.toString())
-                    if (fullTrackList.isNotEmpty()) {
-                        finalTrack = fullTrackList[0]
-                        val qIndex = _queue.indexOfFirst { it.id == trackToPlay.id }
-                        if (qIndex != -1) _queue[qIndex] = finalTrack
+                    val fetched = fullTrackList.firstOrNull { it.id == trackToPlay.id }
+                    if (fetched != null) {
+                        finalTrack = fetched
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -4474,9 +5003,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         permalink = firstArtist.id
                     )
                     finalTrack = finalTrack.copy(user = updatedUser)
-                    val qIndex = _queue.indexOfFirst { it.id == trackToPlay.id }
-                    if (qIndex != -1) _queue[qIndex] = finalTrack
                 }
+            }
+            val playingIndex = currentQueueIndex
+            if (!isActive || _queue.getOrNull(playingIndex) !== trackToPlay || currentTrack?.playbackKey() != selectedKey) return@launch
+            val metadataChanged = finalTrack !== trackToPlay
+            if (finalTrack.localArtworkUri != artwork) finalTrack = finalTrack.copy(localArtworkUri = artwork)
+            if (finalTrack !== trackToPlay) {
+                val originalIndex = matchingQueueIndex(_queue, playingIndex, _originalQueue)
+                _queue[playingIndex] = finalTrack
+                if (originalIndex >= 0) _originalQueue[originalIndex] = finalTrack
+                updateQueueState()
             }
             currentTrack = finalTrack
             MusicManager.currentTrack = finalTrack
@@ -4487,7 +5024,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             isLiked = LikeRepository.isTrackLiked(finalTrack.id)
             loadLyrics(finalTrack)
             loadSocialProof(finalTrack)
-            saveStateAsync(saveQueue = false)
+            saveStateAsync(saveQueue = metadataChanged)
             // Hydration backfills title/artwork the queue entry lacked: re-announce it.
             updateMprisMedia()
             checkAndTriggerKaraokeSeparation(finalTrack)
@@ -4496,7 +5033,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 track = finalTrack,
                 context = currentContext,
                 isManual = true,
-                startPositionMs = if (isCrossfade) currentPosition else 0L
+                startPositionMs = if (isCrossfade) currentPosition else startPosition
             )
 
             if (addToHistory && currentContext?.navigationId?.startsWith("station:") != true && currentContext?.navigationId?.startsWith(
@@ -4517,6 +5054,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
         if (manual) {
             currentTrack?.let { track ->
+                // The pet notices; a favourite skipped this early may get a "go back?" from it.
+                com.alananasss.kittytune.ui.pet.PetEvents.emit(
+                    com.alananasss.kittytune.ui.pet.PetEvent.Skip(track.id, currentPosition, isLiked)
+                )
                 flushListenSession("SKIP_NEXT")
             }
             noteWaveSkip()
@@ -4643,7 +5184,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     artworkUrl = it.thumbnail,
                     durationMs = (it.duration ?: 0) * 1000L,
                     permalinkUrl = "https://youtube.com/watch?v=${it.id}",
-                    source = "youtube"
+                    source = if (lastTrack.source == "youtube_music") "youtube_music" else "youtube"
                 )
             }
 
@@ -4877,6 +5418,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     fun smartPrevious(isCrossfade: Boolean = playerPrefs.getCrossfadeEnabled(), autoPlay: Boolean = true) {
         if (routeRemote("previous")) return
+        com.alananasss.kittytune.ui.pet.PetEvents.emit(com.alananasss.kittytune.ui.pet.PetEvent.Previous)
         if (!applyingTogether && com.alananasss.kittytune.data.together.Together.active.value != null) {
             com.alananasss.kittytune.data.together.Together.control(com.alananasss.kittytune.data.together.TogetherMessage.CONTROL_PREVIOUS, currentPosition)
         }
@@ -4910,11 +5452,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      * source is meaningless, so it is only used when actually playing.
      */
     fun mprisNext() {
+        if (routeRemote("next")) return
         if (isPlaying) playNext(manual = true)
         else playNext(manual = true, isCrossfade = false, autoPlay = false)
     }
 
     fun mprisPrevious() {
+        if (routeRemote("previous")) return
         if (isPlaying) smartPrevious()
         else smartPrevious(isCrossfade = false, autoPlay = false)
     }
@@ -4926,7 +5470,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     fun pause() {
         if (routeRemote("pause")) return
-        if (uiIsPlaying) togglePlayPause()
+        if (isPlaying || (isLoading && playWhenReady)) togglePlayPause()
     }
 
     /** Plays files handed over by the OS, adding them to the local library on the way. */
@@ -4942,6 +5486,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         shuffleEnabled = !shuffleEnabled;
         if (shuffleEnabled) applyShuffle() else revertShuffle();
         updateQueueState();
+        refreshPreloadedNext()
         saveStateAsync(saveQueue = true)
 
         mprisService?.updateShuffle(shuffleEnabled)
@@ -4978,6 +5523,30 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         MusicManager.player.repeatMode = exoMode
     }
 
+    /**
+     * Back to the previous song even well into this one (the pet's "go back?" bubble): unlike [smartPrevious], which
+     * rewinds the current song after its first three seconds.
+     */
+    fun previousTrack() {
+        val prev = currentQueueIndex - 1
+        if (isRemotePlayback || prev < 0 || currentPosition <= 3000L) {
+            smartPrevious()
+            return
+        }
+        com.alananasss.kittytune.ui.pet.PetEvents.emit(com.alananasss.kittytune.ui.pet.PetEvent.Previous)
+        if (!applyingTogether && com.alananasss.kittytune.data.together.Together.active.value != null) {
+            com.alananasss.kittytune.data.together.Together.control(com.alananasss.kittytune.data.together.TogetherMessage.CONTROL_PREVIOUS, 0L)
+        }
+        if (currentTrack != null) flushListenSession("SKIP_PREVIOUS")
+        playTrackAtIndex(prev, addToHistory = false, isCrossfade = playerPrefs.getCrossfadeEnabled(), autoPlay = true)
+        updateMprisMedia()
+    }
+
+    /** Repeat this one song (the pet's "once more?" bubble), whatever the repeat mode was. */
+    fun repeatCurrentTrack() {
+        repeat(3) { if (uiRepeatMode != RepeatMode.ONE) toggleRepeatMode() }
+    }
+
     fun toggleRepeatMode() {
         if (routeRemote("repeat", when (uiRepeatMode) { RepeatMode.NONE -> 1; RepeatMode.ALL -> 2; RepeatMode.ONE -> 0 })) return
         repeatMode = when (repeatMode) {
@@ -4987,6 +5556,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
         applyRepeatMode()
         saveStateAsync(saveQueue = false)
+        com.alananasss.kittytune.ui.pet.PetEvents.emit(com.alananasss.kittytune.ui.pet.PetEvent.Repeat(repeatMode == RepeatMode.ONE))
 
         mprisService?.updateLoopStatus(repeatMode.toMprisLoopStatus())
     }
@@ -5005,19 +5575,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         if (routeRemote("move", from.toLong(), to.toLong())) return
         if (from == to || from !in _queue.indices || to !in _queue.indices) return
 
-        if (from < queueState.size && to < queueState.size) {
-            val mut = queueState.toMutableList()
-            val item = mut.removeAt(from)
-            mut.add(to, item)
-            queueState = mut
-        }
+        val item = _queue.removeAt(from)
+        _queue.add(to, item)
 
-        if (from < _queue.size && to < _queue.size) {
-            val item = _queue.removeAt(from)
-            _queue.add(to, item)
-        }
-
-        if (!shuffleEnabled && from < _originalQueue.size && to < _originalQueue.size + 1) {
+        if (!shuffleEnabled && from in _originalQueue.indices && to in _originalQueue.indices) {
             val originalItem = _originalQueue.removeAt(from)
             _originalQueue.add(to, originalItem)
         }
@@ -5030,13 +5591,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             currentQueueIndex++
         }
 
-        if (MusicManager.player.mediaItemCount > 1) {
-            try {
-                MusicManager.player.removeMediaItem(1)
-            } catch (_: Exception) {
-            }
-        }
-        preloadNextTrack(currentQueueIndex + 1)
+        updateQueueState()
+        refreshPreloadedNext()
 
         saveStateAsync(saveQueue = true)
     }
@@ -5045,37 +5601,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         if (routeRemote("remove", index.toLong())) return
         if (index !in _queue.indices) return
 
-        val trackToRemove = _queue[index]
-
-        // 1. Remove from _queue
+        val originalIndex = matchingQueueIndex(_queue, index, _originalQueue)
+        val wasCurrent = index == currentQueueIndex
         _queue.removeAt(index)
-
-        // 2. Remove from queueState
-        if (index < queueState.size) {
-            val mut = queueState.toMutableList()
-            mut.removeAt(index)
-            queueState = mut
-        }
-
-        // 3. Remove from _originalQueue if present (matching by reference)
-        val origIdx = _originalQueue.indexOfFirst { it === trackToRemove }
-        if (origIdx != -1) _originalQueue.removeAt(origIdx)
-
-        // 4. Update index if current track was moved
-        if (index < currentQueueIndex) {
-            currentQueueIndex--
-        } else if (index == currentQueueIndex) {
-            currentQueueIndex = currentQueueIndex.coerceAtMost((_queue.size - 1).coerceAtLeast(0))
-        }
-
-        // 5. Reset preloaded track in player
-        if (MusicManager.player.mediaItemCount > 1) {
-            try {
-                MusicManager.player.removeMediaItem(1)
-            } catch (_: Exception) {
+        if (originalIndex >= 0) _originalQueue.removeAt(originalIndex)
+        if (index < currentQueueIndex) currentQueueIndex--
+        currentQueueIndex = currentQueueIndex.coerceAtMost(_queue.lastIndex)
+        updateQueueState()
+        if (wasCurrent) {
+            if (_queue.isEmpty()) {
+                MusicManager.stop()
+                currentTrack = null
+                MusicManager.currentTrack = null
+                currentPosition = 0L
+                duration = 0L
+                updateMprisMedia()
+            } else {
+                playTrackAtIndex(currentQueueIndex, addToHistory = false, autoPlay = playWhenReady)
             }
         }
-        preloadNextTrack(currentQueueIndex + 1)
+        refreshPreloadedNext()
 
         saveStateAsync(saveQueue = true)
     }
@@ -5088,13 +5633,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         upcoming.clear()
         _originalQueue.removeAll { original -> dropped.any { it === original } }
         updateQueueState()
-        if (MusicManager.player.mediaItemCount > 1) {
-            runCatching { MusicManager.player.removeMediaItem(1) }
-        }
+        refreshPreloadedNext()
         saveStateAsync(saveQueue = true)
     }
 
     fun playQueueItemNext(index: Int) {
+        if (routeRemote("queue_next", index.toLong())) return
         when (val action = queueNextAction(_queue.size, currentQueueIndex, index)) {
             is QueueNextAction.Move -> moveQueueItem(action.from, action.to)
             is QueueNextAction.Replay -> insertNext(listOf(_queue[action.index]))
@@ -5109,9 +5653,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         if (index == null) {
             insertNext(listOf(track))
         } else {
-            val selected = if (_queue.getOrNull(index) === track) index
-                else _queue.indexOfFirst { it === track }
-            playQueueItemNext(selected)
+            val queue = uiQueueState
+            val selected = if (queue.getOrNull(index) === track) index else queue.indexOfFirst { it === track }
+            if (selected >= 0) playQueueItemNext(selected)
         }
         showMenuSheet = false
     }
@@ -5120,7 +5664,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         if (tracks.isEmpty()) return
         val cleanTracks = com.alananasss.kittytune.data.BlockManager.filterBlocked(tracks)
         if (cleanTracks.isEmpty()) return
-        val insertIndex = currentQueueIndex + 1
+        val portable = cleanTracks.take(500)
+        if (routeRemote("insert_next", state = PlaybackSnapshot(
+                SyncLog.deviceId, System.currentTimeMillis(), portable, 0, 0L, false, false, "NONE"
+            ))) return
+        insertNextLocally(cleanTracks)
+    }
+
+    private fun insertNextLocally(cleanTracks: List<Track>) {
+        val insertIndex = (currentQueueIndex + 1).coerceIn(0, _queue.size)
 
         val uniqueTracks = cleanTracks.map { it.copy() }
 
@@ -5129,14 +5681,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         _queue.addAll(insertIndex, uniqueTracks)
         _originalQueue.addAll(originalInsertIndex, uniqueTracks)
         updateQueueState()
-
-        if (MusicManager.player.mediaItemCount > 1) {
-            try {
-                MusicManager.player.removeMediaItem(1)
-            } catch (_: Exception) {
-            }
-        }
-        preloadNextTrack(currentQueueIndex + 1)
+        refreshPreloadedNext()
 
         saveStateAsync(saveQueue = true)
         emitUiEvent(str("menu_play_next"))
@@ -5163,6 +5708,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         } else {
             playWhenReady = true
             MusicManager.playWhenReadyRequested = true
+            if (failedPlaybackKey != null && currentTrack?.playbackKey() == failedPlaybackKey &&
+                _queue.getOrNull(currentQueueIndex)?.playbackKey() == failedPlaybackKey
+            ) {
+                consecutivePlayerErrors = 0
+                playRobustly(currentQueueIndex, startPosition = currentPosition)
+                return
+            }
             try {
                 player.playWhenReady = true
             } catch (_: Exception) {}
@@ -5189,7 +5741,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
      * the start of the track instead of where it was aimed, which is the whole of "playback starts
      * from the very beginning" for anyone whose track came in without a duration (issue #33).
      */
-    fun seekTo(position: Long) {
+    fun seekTo(position: Long) = seekTo(position, fromTogetherSync = false)
+
+    private fun seekTo(position: Long, fromTogetherSync: Boolean) {
         scrubPreview = null
         if (routeRemote("seek", position)) return
         SyncPlayback.claimLocal()
@@ -5199,13 +5753,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val known = duration.takeIf { it > 0L }
         val target =
             if (known != null) position.coerceIn(0L, known) else position.coerceAtLeast(0L)
-        seekTargetPosition = target
         lastSeekTimestamp = System.currentTimeMillis()
         currentPosition = target
 
         // If seeking to the very end of the track (within 500ms of duration or at duration),
         // cleanly advance to the next track in the queue or loop instead of freezing (issue #33).
-        if (known != null && target >= known - 500L) {
+        if (!fromTogetherSync && known != null && target >= known - 500L) {
             listenSession?.onSeek(target)
             SoundCloudTelemetryTracker.onTrackSeeked(target)
             saveStateAsync(savePositionOnly = true)
@@ -5240,6 +5793,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
         val t = currentTrack ?: return
         isLiked = !isLiked
+        com.alananasss.kittytune.ui.pet.PetEvents.emit(
+            if (isLiked) com.alananasss.kittytune.ui.pet.PetEvent.Like else com.alananasss.kittytune.ui.pet.PetEvent.Unlike
+        )
 
         if (isLiked) {
             LikeRepository.addLike(t)
@@ -5363,6 +5919,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     override fun sharedCurrent() = currentTrack?.let { com.alananasss.kittytune.data.together.SharedTrack.of(it) }
     override fun sharedPositionMs() = currentPosition
     override fun sharedIsPlaying() = isPlaying
+    override fun sharedPlaybackForSync(): TogetherSyncPlayback? {
+        val track = currentTrack ?: return null
+        val engine = player
+        if (isRemotePlayback || !engine.isReadyForPlayback || isLoading) return null
+        val playingId = engine.currentMediaItem?.mediaId?.removePrefix("yt_")
+        if (playingId != track.id.toString()) return null
+        return TogetherSyncPlayback(track.id, track.source, engine.currentPosition, engine.isPlaying)
+    }
     override fun sharedUpcoming() = _queue.drop(currentQueueIndex + 1).map { com.alananasss.kittytune.data.together.SharedTrack.of(it) }
     override fun sharedAutomix() = playerPrefs.getAutomixEnabled()
 
@@ -5379,8 +5943,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             // any newer one, whether it pauses (l.4674 applies it immediately) or resumes (the
             // stale pause must not fire after it).
             val generation = ++togetherFollowGeneration
+            if (track.isLocalOnly) {
+                if (player.playWhenReady) pause()
+                return
+            }
             if (playerPrefs.getAutomixEnabled() != automix) playerPrefs.setAutomixEnabled(automix)
-            if (currentTrack?.id != track.id) {
+            if (currentTrack?.id != track.id || currentTrack?.source != track.source) {
                 pendingSeekPosition = positionMs
                 val tracks = listOf(track) + upcoming.orEmpty().filter { it.id != track.id }
                 playPlaylist(tracks.map { it.toTrack() }, 0, togetherContext(), maintainPlayerState = true, respectShuffle = false)
@@ -5400,7 +5968,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 }
                 return
             }
-            if (kotlin.math.abs(currentPosition - positionMs) > TOGETHER_MAX_DRIFT_MS) seekTo(positionMs)
+            if (kotlin.math.abs(player.currentPosition - positionMs) > TOGETHER_SYNC_TOLERANCE_MS) {
+                seekTo(positionMs, fromTogetherSync = true)
+            }
             if (isPlaying != this.isPlaying) togglePlayPause()
             if (upcoming != null) {
                 val mine = _queue.drop(currentQueueIndex + 1).map { it.id }
@@ -5430,12 +6000,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         com.alananasss.kittytune.data.together.Together.onHostPlaybackChanged()
     }
 
-    override fun hostPlayNext(track: com.alananasss.kittytune.data.together.SharedTrack) {
+    override fun hostPlayNext(track: com.alananasss.kittytune.data.together.SharedTrack) = hostPlayNext(listOf(track))
+
+    override fun hostPlayNext(tracks: List<com.alananasss.kittytune.data.together.SharedTrack>) {
+        if (tracks.isEmpty()) return
         val at = (currentQueueIndex + 1 + togetherNextOffset).coerceIn(0, _queue.size)
-        val item = track.toTrack()
-        _queue.add(at, item)
-        _originalQueue.add(item)
-        togetherNextOffset++
+        val items = tracks.map { it.toTrack() }
+        _queue.addAll(at, items)
+        _originalQueue.addAll(items)
+        togetherNextOffset += items.size
         updateQueueState()
         if (MusicManager.player.mediaItemCount > 1) runCatching { MusicManager.player.removeMediaItem(1) }
         preloadNextTrack(currentQueueIndex + 1)
@@ -5538,6 +6111,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     fun dislikeCurrentTrackInMix() {
         if (routeRemote("dislike")) return
         val track = currentTrack ?: return
+        com.alananasss.kittytune.ui.pet.PetEvents.emit(com.alananasss.kittytune.ui.pet.PetEvent.Dislike)
         if (isMyWaveActive) com.alananasss.kittytune.data.wave.WaveFeedback.onDisliked(track)
         playerPrefs.addMixDislikedTrack(track.id)
         if (isLiked) {
@@ -5629,15 +6203,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun setRainVolume(volume: Float) {
-        effectsState =
-            effectsState.copy(rainVolume = volume); MusicManager.applyEffects(effectsState); viewModelScope.launch(
-            Dispatchers.IO
-        ) { playerPrefs.saveEffects(effectsState) }
+        effectsState = effectsState.copy(rainVolume = volume)
+        applyEffectsAndSave()
     }
 
     fun setCustomSpeed(speed: Float) {
         if (routeRemote("speed", (speed * 100f).toLong())) {
             effectsState = effectsState.copy(speed = speed)
+            clearModifiedAudioFxPreset()
             return
         }
         val factor = if (isPreciseSpeedEnabled) 20f else 10f;
@@ -5749,9 +6322,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             }
             viewModelScope.launch(Dispatchers.IO) {
                 // 1. Check local cache and download first (instant, offline, zero latency)
-                var url: String? = com.alananasss.kittytune.data.cache.AudioCache.lookup(track.id)?.absolutePath
+                var url: String? = com.alananasss.kittytune.data.cache.AudioCache.lookup(track)?.absolutePath
                 if (url == null) {
-                    url = com.alananasss.kittytune.data.DownloadManager.getLocalTrack(track.id)?.localAudioPath?.takeIf { java.io.File(it).exists() }
+                    url = com.alananasss.kittytune.data.DownloadManager.getLocalTrack(track.id)?.takeIf { it.matchesPlayback(track) }?.localAudioPath?.takeIf { java.io.File(it).exists() }
                 }
                 if (url == null) {
                     val mediaItem = MusicManager.player.currentMediaItem
@@ -5765,7 +6338,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                     }
                 }
                 if (url == null) {
-                    url = com.alananasss.kittytune.data.StreamResolver.cachedStreamUrl(track.id)
+                    url = com.alananasss.kittytune.data.StreamResolver.cachedStreamUrl(track)
                         ?: com.alananasss.kittytune.data.StreamResolver.resolveStream(track)
                 }
                 if (!url.isNullOrEmpty()) {
@@ -5916,6 +6489,95 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     var pinnedAudioFx by mutableStateOf(playerPrefs.getPinnedAudioFx())
         private set
 
+    /** Why a name cannot be used for a preset, or null when it can. [except] is the preset being renamed. */
+    fun audioFxPresetNameError(name: String, except: String? = null): AudioFxPresetNameError? {
+        val trimmed = name.trim()
+        return when {
+            trimmed.isEmpty() -> AudioFxPresetNameError.EMPTY
+            trimmed.length > AudioFxPreset.MAX_NAME_LENGTH -> AudioFxPresetNameError.TOO_LONG
+            audioFxPresets.keys.any { it.equals(trimmed, ignoreCase = true) && !it.equals(except, ignoreCase = false) } ->
+                AudioFxPresetNameError.TAKEN
+            else -> null
+        }
+    }
+
+    /** Saves the current sound under [name]. It plays already, so it is the active preset from now on. */
+    fun saveAudioFxPreset(name: String, preset: AudioFxPreset = currentAudioFxPreset): Boolean {
+        val trimmedName = name.trim()
+        if (audioFxPresetNameError(trimmedName) != null) return false
+        storeAudioFxPresets(audioFxPresets + (trimmedName to preset.portable()))
+        return true
+    }
+
+    /** Renames a preset in place, keeping its position, and keeps it active when it was. */
+    fun renameAudioFxPreset(name: String, newName: String): Boolean {
+        val trimmed = newName.trim()
+        if (name !in audioFxPresets || audioFxPresetNameError(trimmed, except = name) != null) return false
+        if (trimmed == name) return true
+        storeAudioFxPresets(audioFxPresets.entries.associate { (key, value) -> (if (key == name) trimmed else key) to value })
+        audioFxPresetActivation?.takeIf { it.name == name }?.let { updateAudioFxPresetActivation(it.copy(name = trimmed)) }
+        return true
+    }
+
+    /** Replaces a preset's sound with what is playing now. */
+    fun updateAudioFxPreset(name: String): Boolean {
+        if (name !in audioFxPresets) return false
+        val activation = audioFxPresetActivation
+        storeAudioFxPresets(audioFxPresets + (name to currentAudioFxPreset.portable()))
+        // Turning it off later should still go back to what played before the presets, not to itself.
+        if (activation != null && activation.name != name) updateAudioFxPresetActivation(activation.copy(name = name))
+        return true
+    }
+
+    fun deleteAudioFxPreset(name: String) {
+        if (name !in audioFxPresets) return
+        storeAudioFxPresets(audioFxPresets - name)
+        clearModifiedAudioFxPreset()
+    }
+
+    private fun storeAudioFxPresets(presets: Map<String, AudioFxPreset>) {
+        playerPrefs.saveAudioFxPresets(presets)
+        audioFxPresets = presets
+    }
+
+    /**
+     * Turns a preset on, or off when it is what plays now. Off goes back to what played before the first
+     * preset of the sequence, or to no effects when that is unknown (a preset saved from the current sound).
+     * Returns false when the result needs the loud-volume warning first; nothing changes then.
+     */
+    fun toggleAudioFxPreset(name: String): Boolean {
+        val preset = audioFxPresets[name] ?: return true
+        val current = currentAudioFxPreset
+        val isOn = preset == current.portable()
+        val activation = audioFxPresetActivation?.takeIf { audioFxPresets[it.name] == current.portable() }
+        val target = if (isOn) activation?.previous ?: AudioFxPreset.neutral(current) else preset
+        if (target.effects.isEarrapeEnabled && !hasSeenEarrapeWarning()) return false
+        if (effectsState.speed != target.effects.speed) {
+            routeRemote("speed", (target.effects.speed * 100f).roundToInt().toLong())
+        }
+
+        effectsState = target.effects
+        equalizerState = target.equalizer
+        // Switching presets keeps the settings from before the first preset in this sequence.
+        updateAudioFxPresetActivation(
+            if (isOn) null else AudioFxPresetActivation(name, activation?.previous ?: current)
+        )
+        applyEqualizerAndSave()
+        applyEffectsAndSave()
+        ConnectManager.publish(connectSnapshot())
+        return true
+    }
+
+    private fun clearModifiedAudioFxPreset() {
+        val activation = audioFxPresetActivation ?: return
+        if (audioFxPresets[activation.name] != currentAudioFxPreset.portable()) updateAudioFxPresetActivation(null)
+    }
+
+    private fun updateAudioFxPresetActivation(activation: AudioFxPresetActivation?) {
+        audioFxPresetActivation = activation
+        playerPrefs.saveAudioFxPresetActivation(activation)
+    }
+
     fun disableEffects(fxIds: Collection<String>) {
         if (fxIds.isEmpty()) return
         var state = effectsState
@@ -5975,32 +6637,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     fun togglePinAudioFx(fxId: String): Boolean {
-        val current = pinnedAudioFx.toMutableList()
-        val isPinned = current.contains(fxId)
-        if (isPinned) {
-            current.remove(fxId)
-            disableEffect(fxId)
-        } else {
-            current.add(fxId)
-        }
-        pinnedAudioFx = current
-        playerPrefs.setPinnedAudioFx(current)
+        val pinned = pinnedAudioFx
+        updatePinnedAudioFx(if (fxId in pinned) pinned - fxId else pinned + fxId)
         return true
     }
 
+    /**
+     * Sets which effects the grid shows, in order. Only the grid changes: an effect taken off it keeps
+     * playing, and stays on in the full list, where it can be turned off.
+     */
     fun updatePinnedAudioFx(fxIds: List<String>) {
-        val removed = pinnedAudioFx.filterNot { fxIds.contains(it) }
-        disableEffects(removed)
+        storePinnedAudioFx(fxIds.filterNot(AudioFxPreset::isTileId).distinct())
+    }
+
+    private fun storePinnedAudioFx(fxIds: List<String>) {
         pinnedAudioFx = fxIds
         playerPrefs.setPinnedAudioFx(fxIds)
     }
 
     fun resetPinnedAudioFx() {
-        val defaults = PlayerPreferences.DEFAULT_PINNED_AUDIO_FX
-        val removed = pinnedAudioFx.filterNot { defaults.contains(it) }
-        disableEffects(removed)
-        pinnedAudioFx = defaults
-        playerPrefs.setPinnedAudioFx(defaults)
+        updatePinnedAudioFx(PlayerPreferences.DEFAULT_PINNED_AUDIO_FX)
     }
 
     fun isAudioFxPinned(fxId: String): Boolean = pinnedAudioFx.contains(fxId)
@@ -6020,8 +6676,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
     private fun applyEffectsAndSave() {
+        clearModifiedAudioFxPreset()
         MusicManager.applyEffects(effectsState)
         mprisService?.updateRate(effectsState.speed.toDouble())
+        updateDiscordPresence()
         viewModelScope.launch(Dispatchers.IO) {
             playerPrefs.saveEffects(
                 effectsState
@@ -6032,7 +6690,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var equalizerSaveJob: Job? = null
 
     private fun applyEqualizerAndSave() {
+        clearModifiedAudioFxPreset()
         MusicManager.applyEqualizer(equalizerState)
+        updateDiscordPresence()
         val snapshot = equalizerState
         equalizerSaveJob?.cancel()
         equalizerSaveJob = viewModelScope.launch(Dispatchers.IO) {
@@ -6276,6 +6936,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         _queue.addAll(uniqueTracks)
         _originalQueue.addAll(uniqueTracks)
         updateQueueState()
+        refreshPreloadedNext()
         saveStateAsync(saveQueue = true)
         emitUiEvent(str("menu_add_queue"))
     }
@@ -6300,13 +6961,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     /** Captured on the UI thread; a live controller never overwrites the local player. */
     private fun connectSnapshot(): PlaybackSnapshot? {
         val window = connectQueueWindow.capture(queueState, currentQueueIndex) ?: return null
+        val track = window.queue[window.index]
         return PlaybackSnapshot(
             SyncLog.deviceId, System.currentTimeMillis(), window.queue,
             window.index, currentPosition.coerceAtLeast(0L), isPlaying, shuffleEnabled, repeatMode.name,
             volume = volume, isLiked = isLiked, isYourMixActive = isYourMixActive,
             speed = effectsState.speed,
             sleepTimerRemainingMs = sleepTimerRemainingMs.takeIf { isSleepTimerActive && !sleepTimerEndOfTrack },
-            sleepTimerEndOfTrack = sleepTimerEndOfTrack.takeIf { isSleepTimerActive }
+            sleepTimerEndOfTrack = sleepTimerEndOfTrack.takeIf { isSleepTimerActive },
+            durationMs = duration.takeIf { it > 0L && track.playbackKey() == currentTrack?.playbackKey() },
+            aiVerdict = aiVerdictFor(track),
         )
     }
 
@@ -6361,14 +7025,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 }
                 ConnectManager.publish(connectSnapshot())
             }
-            "queue", "remove" -> {
+            "queue", "remove", "queue_next" -> {
                 val state = connectSnapshot() ?: error("Queue is empty")
                 require(command.value in 0L until state.queue.size.toLong()) { "Invalid queue item" }
                 val start = if (queueState.size > 500) (currentQueueIndex - 250).coerceIn(0, queueState.size - 500) else 0
                 val index = command.value.toInt() + start
-                if (command.action == "queue") skipToQueueItem(index) else {
-                    require(index != currentQueueIndex) { "Cannot remove the playing track" }
-                    removeTrackFromQueue(index)
+                when (command.action) {
+                    "queue" -> skipToQueueItem(index)
+                    "queue_next" -> playQueueItemNext(index)
+                    else -> {
+                        require(index != currentQueueIndex) { "Cannot remove the playing track" }
+                        removeTrackFromQueue(index)
+                    }
                 }
             }
             "move" -> {
@@ -6377,10 +7045,16 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 val start = if (queueState.size > 500) (currentQueueIndex - 250).coerceIn(0, queueState.size - 500) else 0
                 moveQueueItem(command.value.toInt() + start, command.value2.toInt() + start)
             }
-            "append" -> {
+            "append", "insert_next" -> {
                 val tracks = command.state?.queue ?: error("No tracks")
                 require(tracks.size in 1..500 && tracks.none { it.source == "local" })
-                addToQueue(tracks)
+                if (command.action == "insert_next") {
+                    val playable = BlockManager.filterBlocked(tracks)
+                    require(playable.isNotEmpty()) { "No playable tracks" }
+                    insertNextLocally(playable)
+                } else {
+                    addToQueue(tracks)
+                }
             }
             "transfer" -> {
                 ConnectManager.selectDevice(null)
@@ -6389,8 +7063,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 require(remote.positionMs >= 0 && remote.repeatMode in listOf("NONE", "ALL", "ONE")) { "Invalid playback state" }
                 val track = remote.queue[remote.currentIndex]
                 require(track.source != "local") { "Local files are unavailable on another device" }
+                require(!BlockManager.isBlocked(track)) { "Track is blocked" }
+                rememberAiVerdict(track, remote.aiVerdict)
                 val portable = remote.queue.filter { it.source != "local" }
-                val index = remote.queue.subList(0, remote.currentIndex).count { it.source != "local" }
+                val index = filteredQueueIndex(remote.queue, remote.currentIndex) { it.source != "local" }
                 require(index >= 0)
                 shuffleEnabled = false
                 pendingSeekPosition = remote.positionMs
@@ -6453,6 +7129,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val c = currentContext
         val s = shuffleEnabled
         val r = repeatMode
+        val index = matchingQueueIndex(_queue, currentQueueIndex, _originalQueue)
         if (savePositionOnly) {
             playerPrefs.savePosition(p)
             return
@@ -6466,14 +7143,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 val freshC = currentContext
                 val freshS = shuffleEnabled
                 val freshR = repeatMode
+                val freshIndex = matchingQueueIndex(_queue, currentQueueIndex, _originalQueue)
+                val qSnapshot = _originalQueue.toList()
                 withContext(Dispatchers.IO) {
-                    val qSnapshot = _originalQueue.toList()
-                    playerPrefs.savePlaybackState(freshT, freshP, qSnapshot, freshC, freshS, freshR)
+                    playerPrefs.savePlaybackState(freshT, freshP, qSnapshot, freshC, freshS, freshR, queueIndex = freshIndex)
                 }
             }
         } else {
             viewModelScope.launch(Dispatchers.IO) {
-                playerPrefs.savePlaybackState(t, p, emptyList(), c, s, r, saveQueue = false)
+                playerPrefs.savePlaybackState(t, p, emptyList(), c, s, r, saveQueue = false, queueIndex = index)
             }
         }
     }
@@ -6481,15 +7159,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     private var prebufferJob: Job? = null
 
     private fun triggerPrebuffer(nextTrack: Track, plan: com.alananasss.kittytune.audio.automix.AutomixPlan?) {
-        if (MusicManager.isPrebuffered(nextTrack.id)) return
+        if (MusicManager.isPrebuffered(nextTrack)) return
         prebufferJob?.cancel()
         prebufferJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 var resolvedUrl: String? = null
                 var offlineKeySetId: ByteArray? = null
 
-                val db = com.alananasss.kittytune.data.local.AppDatabase.downloadDao
-                val localTrack = db.getTrack(nextTrack.id)
+                val localTrack = findLocalTrack(nextTrack)
                 if (localTrack != null && localTrack.localAudioPath.isNotEmpty()) {
                     if (localTrack.localAudioPath.startsWith("exo_cache://")) {
                         val parts = localTrack.localAudioPath.removePrefix("exo_cache://").split("::", limit = 3)
@@ -6518,10 +7195,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 }
 
                 if (resolvedUrl != null) {
-                    val mediaItem = buildMediaItem(nextTrack, null, resolvedUrl, offlineKeySetId)
+                    val artwork = localTrack?.savedArtworkUri()
+                    val bufferedTrack = if (artwork == nextTrack.localArtworkUri) nextTrack else nextTrack.copy(localArtworkUri = artwork)
+                    val mediaItem = buildMediaItem(bufferedTrack, null, resolvedUrl, offlineKeySetId)
                     withContext(Dispatchers.Main) {
-                        MusicManager.prebufferTransition(mediaItem, nextTrack, plan)
+                        MusicManager.prebufferTransition(mediaItem, bufferedTrack, plan)
                     }
+                    prefetchTrackColors(bufferedTrack)
+                } else {
+                    prefetchTrackColors(nextTrack)
                 }
             } catch (e: Exception) {
                 Logger.e("PlayerViewModel", "triggerPrebuffer failed for track ${nextTrack.id}: ${e.message}")
@@ -6538,6 +7220,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             var lastAutomixCheckTime = 0L
             while (isActive && isPlaying) {
                 try {
+                    isLocalSeekPending = player.isSeekPending
                     if (!isLoading) {
                         updateWindowsMedia(MusicManager.player.currentPosition, periodic = true)
                     }
@@ -6550,15 +7233,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
                         val rawEnginePos = MusicManager.player.currentPosition.coerceAtLeast(0L)
                         val enginePos = if (duration > 0L) rawEnginePos.coerceIn(0L, duration) else rawEnginePos
-                        val timeSinceSeek = System.currentTimeMillis() - lastSeekTimestamp
-                        if (timeSinceSeek < 800L) {
-                            if (kotlin.math.abs(enginePos - seekTargetPosition) < 1500L) {
-                                currentPosition = enginePos
-                            }
-                        } else {
-                            currentPosition = enginePos
-                        }
-                        mprisService?.syncPosition(enginePos)
+                        if (!isLocalSeekPending) currentPosition = enginePos
+                        if (!isRemotePlayback) mprisService?.syncPosition(enginePos)
                         ensureListenSession()
                         listenSession?.onPosition(currentPosition)
 
@@ -6632,7 +7308,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                                 }
 
                                 if (automixEnabled) {
-                                    if (nextTrack != null && remainingToTrigger in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack.id)) {
+                                    if (nextTrack != null && remainingToTrigger in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack)) {
                                         triggerPrebuffer(nextTrack, plan)
                                     }
 
@@ -6646,7 +7322,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                                     }
                                 } else if (!isGaplessAlbum && crossfadeEnabled) {
                                     val remainingToCrossfade = (dur - crossfadeMs) - currentPosition
-                                    if (nextTrack != null && remainingToCrossfade in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack.id)) {
+                                    if (nextTrack != null && remainingToCrossfade in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack)) {
                                         triggerPrebuffer(nextTrack, null)
                                     }
                                     if (currentPosition >= (dur - crossfadeMs) && !MusicManager.player.isCrossfadingOut) {
@@ -6657,7 +7333,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                                 }
                             } else if (!isGaplessAlbum && crossfadeEnabled && dur > 0L) {
                                 val remainingToCrossfade = (dur - crossfadeMs) - currentPosition
-                                if (nextTrack != null && remainingToCrossfade in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack.id)) {
+                                if (nextTrack != null && remainingToCrossfade in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack)) {
                                     triggerPrebuffer(nextTrack, null)
                                 }
                                 if (currentPosition >= (dur - crossfadeMs) && !MusicManager.player.isCrossfadingOut) {
@@ -6670,7 +7346,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                             }
                         } else if (!isGaplessAlbum && crossfadeEnabled && dur > 0L) {
                             val remainingToCrossfade = (dur - crossfadeMs) - currentPosition
-                            if (nextTrack != null && remainingToCrossfade in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack.id)) {
+                            if (nextTrack != null && remainingToCrossfade in 1000L..12000L && !MusicManager.player.isCrossfadingOut && !MusicManager.isPrebuffered(nextTrack)) {
                                 triggerPrebuffer(nextTrack, null)
                             }
                             if (currentPosition >= (dur - crossfadeMs) && !MusicManager.player.isCrossfadingOut) {
@@ -6716,7 +7392,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     internal fun finishScrub(owner: Any): Long? {
         val position = scrubPreview?.takeIf { it.owner === owner }?.positionMs ?: return null
         seekTo(position)
-        seekBarRevision++
+        if (isRemotePlayback) seekBarRevision++
         return position
     }
 
@@ -6846,12 +7522,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
     }
 
 
+    private suspend fun findLocalTrack(track: Track): LocalTrack? =
+        try {
+            AppDatabase.downloadDao.getTrack(track.id)?.takeIf { it.matchesPlayback(track) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+
     private fun restoreSession() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val lastQueue = com.alananasss.kittytune.data.BlockManager.filterBlocked(playerPrefs.getLastQueue())
+                val savedQueue = playerPrefs.getLastQueue()
+                val lastQueue = BlockManager.filterBlocked(savedQueue)
+                val savedIndex = filteredQueueIndex(savedQueue, playerPrefs.getLastQueueIndex()) { !BlockManager.isBlocked(it) }
                 val lastTrack = playerPrefs.getLastTrack()?.takeUnless {
                     com.alananasss.kittytune.data.BlockManager.isBlocked(it)
+                }?.let { saved ->
+                    val artwork = findLocalTrack(saved)?.savedArtworkUri()
+                    if (artwork == null) saved else saved.copy(localArtworkUri = artwork)
                 }
                 val lastPosition = playerPrefs.getLastPosition()
                 val lastContext = playerPrefs.getLastContext()
@@ -6870,7 +7560,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         currentTrack = lastTrack
                         MusicManager.currentTrack = lastTrack; isLiked =
                             LikeRepository.isTrackLiked(lastTrack.id); loadLyrics(lastTrack)
-                        currentQueueIndex = _queue.indexOfFirst { it.id == lastTrack.id }
+                        currentQueueIndex = resolveQueueIndex(_queue, lastTrack.id, savedIndex)
                         if (currentQueueIndex == -1) {
                             _queue.add(0, lastTrack); _originalQueue.add(
                                 0,
@@ -6933,9 +7623,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             if (!isPlaying && !isRemotePlayback &&
                 com.alananasss.kittytune.data.together.Together.active.value == null && remote != null) {
                 val track = remote.queue.getOrNull(remote.currentIndex)
-                if (track != null && track.source != "local") {
+                if (track != null && track.source != "local" && !BlockManager.isBlocked(track)) {
                     val portable = remote.queue.filter { it.source != "local" }
-                    val index = portable.indexOfFirst { it.id == track.id }
+                    val index = filteredQueueIndex(remote.queue, remote.currentIndex) { it.source != "local" }
                     if (index >= 0) {
                         val shouldPlay = false // Live playback moves only through an explicit device selection.
                         val position = if (shouldPlay) remote.projectedPosition(System.currentTimeMillis())
@@ -6973,10 +7663,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             }
 
             withContext(Dispatchers.IO) {
-                val savedQueue = com.alananasss.kittytune.data.BlockManager.filterBlocked(playerPrefs.getLastQueue())
+                val storedQueue = playerPrefs.getLastQueue()
+                val savedQueue = BlockManager.filterBlocked(storedQueue)
+                val savedIndex = filteredQueueIndex(storedQueue, playerPrefs.getLastQueueIndex()) { !BlockManager.isBlocked(it) }
                 val savedContext = playerPrefs.getLastContext()
 
                 withContext(Dispatchers.Main) {
+                    if (_queue.isNotEmpty()) return@withContext
                     if (savedQueue.isNotEmpty()) {
                         _queue.clear()
                         _queue.addAll(savedQueue)
@@ -6985,7 +7678,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         updateQueueState()
 
                         if (currentTrack != null) {
-                            currentQueueIndex = _queue.indexOfFirst { it.id == currentTrack!!.id }.coerceAtLeast(0)
+                            currentQueueIndex = resolveQueueIndex(_queue, currentTrack?.id, savedIndex).coerceAtLeast(0)
                         }
                         if (shuffleEnabled && _queue.size > 1) {
                             applyShuffle(currentQueueIndex)
@@ -7062,12 +7755,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
     private fun observeArtworkColors() {
         viewModelScope.launch {
-            snapshotFlow { currentTrack }
+            snapshotFlow { uiCurrentTrack }
                 .distinctUntilChangedBy { it?.fullResArtwork }
-                .collect { track ->
+                .collectLatest { track ->
                     if (track == null) {
                         com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = null
                         com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors = emptyList()
+                        backgroundColor = Color(0xFF1E1E1E)
                     } else {
                         updatePlayerColors(track)
                     }
@@ -7118,59 +7812,82 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         }
     }
 
-    private fun updatePlayerColors(track: Track) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val isDarkMode = playerPrefs.getThemeMode() != com.alananasss.kittytune.data.local.AppThemeMode.LIGHT
+    private fun artCacheFileFor(track: Track): File =
+        File(com.alananasss.kittytune.core.AppDirs.imageCacheDir, "art_${track.id}.jpg")
 
-            // No real cover: `fullResArtwork` invents a random picsum image for those, and seeding
-            // the whole palette from a stranger's photo is worse than falling back to the key
-            // colour the user picked.
-            if (track.fullResArtwork.startsWith(PLACEHOLDER_ARTWORK_PREFIX)) {
-                com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = null
-                com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors = emptyList()
-                return@launch
-            }
+    private fun applyTrackArtworkColors(colors: TrackArtworkColors, isDarkMode: Boolean) {
+        backgroundColor = if (isDarkMode) colors.dominantDark else colors.dominantLight
+        com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = colors.seedColor
+        com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors = colors.meshColors
+    }
 
-            // Spotify catalog: use Spotify's own cover color extraction (one
-            // tiny request) instead of downloading and analyzing the artwork.
-            if (isSpotifyTrack(track)) {
-                val extracted = com.alananasss.kittytune.data.spotify.SpotifyRepository
-                    .getExtractedColors(track.artworkUrl)
-                if (extracted != null && !extracted.isFallback) {
-                    val chosen = if (isDarkMode) extracted.light else extracted.dark
-                    val color = parseHexColor(chosen)
-                    if (color != null) {
-                        backgroundColor = color
-                        com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = backgroundColor.toArgb()
-                        return@launch
-                    }
+    private fun applyCachedPlayerColorsIfAvailable(track: Track, isDarkMode: Boolean): Boolean {
+        if (track.fullResArtwork.startsWith(PLACEHOLDER_ARTWORK_PREFIX)) {
+            com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = null
+            com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors = emptyList()
+            backgroundColor = Color(0xFF1E1E1E)
+            return true
+        }
+        if (isSpotifyTrack(track)) {
+            val cachedSpotify = com.alananasss.kittytune.data.spotify.SpotifyRepository
+                .cachedExtractedColors(track.artworkUrl)
+            if (cachedSpotify != null && !cachedSpotify.isFallback) {
+                val chosen = if (isDarkMode) cachedSpotify.light else cachedSpotify.dark
+                val color = parseHexColor(chosen)
+                if (color != null) {
+                    backgroundColor = color
+                    com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = color.toArgb()
+                    com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors =
+                        ArtworkPalette.cachedTrackColors(track.fullResArtwork)?.meshColors ?: emptyList()
+                    return true
                 }
             }
+        }
+        val cachedArtwork = ArtworkPalette.cachedTrackColors(track.fullResArtwork) ?: return false
+        applyTrackArtworkColors(cachedArtwork, isDarkMode)
+        return true
+    }
 
-            val bitmap = loadBitmap(track.fullResArtwork)
-            if (bitmap != null) {
-                try {
-                    val artFile = File(com.alananasss.kittytune.core.AppDirs.imageCacheDir, "art_${track.id}.jpg")
-                    if (!artFile.exists()) {
-                        javax.imageio.ImageIO.write(bitmap, "jpg", artFile)
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+    private suspend fun prefetchTrackColors(track: Track) {
+        if (track.fullResArtwork.startsWith(PLACEHOLDER_ARTWORK_PREFIX)) return
+        if (isSpotifyTrack(track)) {
+            com.alananasss.kittytune.data.spotify.SpotifyRepository.getExtractedColors(track.artworkUrl)
+        }
+        if (ArtworkPalette.cachedTrackColors(track.fullResArtwork) == null) {
+            ArtworkPalette.extractTrackColors(track.fullResArtwork, localFallbackFile = artCacheFileFor(track))
+        }
+    }
 
-                // Desktop app is dark-first; pick a light vibrant color for contrast on dark bg.
-                backgroundColor = ArtworkPalette.dominantColor(bitmap, preferLight = isDarkMode)
-                // The theme seeds from the cover's own colour, not from the lightened backdrop:
-                // the palette style the user chose is what should decide tone from there.
-                com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor =
-                    ArtworkPalette.dominantSeed(bitmap).toArgb()
-                // And the several colours the full player's background moves through — read from the same
-                // bitmap we already have decoded, so this costs a histogram and no extra request (issue #33).
-                com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors =
-                    ArtworkPalette.meshPalette(bitmap).map { it.toArgb() }
-            } else {
-                backgroundColor = Color(0xFF1E1E1E)
+    private suspend fun updatePlayerColors(track: Track) {
+        val isDarkMode = playerPrefs.getThemeMode() != com.alananasss.kittytune.data.local.AppThemeMode.LIGHT
+        if (applyCachedPlayerColorsIfAvailable(track, isDarkMode)) return
+
+        if (isSpotifyTrack(track)) {
+            val extracted = withContext(Dispatchers.IO) {
+                com.alananasss.kittytune.data.spotify.SpotifyRepository.getExtractedColors(track.artworkUrl)
             }
+            if (!currentCoroutineContext().isActive) return
+            if (extracted != null && !extracted.isFallback) {
+                val chosen = if (isDarkMode) extracted.light else extracted.dark
+                val color = parseHexColor(chosen)
+                if (color != null) {
+                    backgroundColor = color
+                    com.alananasss.kittytune.ui.theme.ThemeState.coverSeedColor = color.toArgb()
+                    com.alananasss.kittytune.ui.theme.ThemeState.coverMeshColors =
+                        ArtworkPalette.cachedTrackColors(track.fullResArtwork)?.meshColors ?: emptyList()
+                    return
+                }
+            }
+        }
+
+        val extracted = withContext(Dispatchers.IO) {
+            ArtworkPalette.extractTrackColors(track.fullResArtwork, localFallbackFile = artCacheFileFor(track))
+        }
+        if (!currentCoroutineContext().isActive) return
+        if (extracted != null) {
+            applyTrackArtworkColors(extracted, isDarkMode)
+        } else {
+            backgroundColor = Color(0xFF1E1E1E)
         }
     }
 
@@ -7197,24 +7914,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         index: Int,
         autoPlay: Boolean = true,
         startPosition: Long = 0L,
-        allowSkipOnFailure: Boolean = true,
         isCrossfade: Boolean = false
     ) {
         if (index !in _queue.indices) return
 
         val trackToPlay = _queue[index]
+        val selectedKey = trackToPlay.playbackKey()
+        failedPlaybackKey = null
+        MusicManager.isLoadingTrack = true
+        isLoading = true
         currentStreamSource = trackToPlay.source
 
-        if (isCrossfade && MusicManager.isPrebuffered(trackToPlay.id)) {
+        if (isCrossfade && MusicManager.isPrebuffered(trackToPlay)) {
             val emptyItem = com.alananasss.kittytune.media.MediaItem.Builder()
                 .setMediaId(trackToPlay.id.toString())
                 .setTrack(trackToPlay)
                 .build()
-            viewModelScope.launch(Dispatchers.Main) {
+            playJob?.cancel()
+            playJob = viewModelScope.launch(Dispatchers.Main) {
                 try {
                     // A skip may have replaced this load while it was resolving. The newer
                     // selection owns the player now; starting this one would play two tracks.
-                    if (currentQueueIndex != index || currentTrack?.id != trackToPlay.id) return@launch
+                    if (currentQueueIndex != index || currentTrack?.playbackKey() != selectedKey) return@launch
                     val shouldPlay = autoPlay && MusicManager.playWhenReadyRequested && playWhenReady
                     if (shouldPlay) {
                         isLoading = false
@@ -7239,12 +7960,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         progressUpdateJob?.cancel()
                     }
                     MusicManager.isLoadingTrack = false
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
-                    e.printStackTrace()
-                    MusicManager.cancelCrossfade()
-                    isLoading = false
-                    isPlaying = false
-                    MusicManager.isLoadingTrack = false
+                    Logger.w("PlayerViewModel", "Could not start transition: ${e.message}")
+                    reportPlaybackFailure(trackToPlay)
                 }
             }
             return
@@ -7262,10 +7982,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             )
             var resolvedUrl: String? = null
             var offlineKeySetId: ByteArray? = null
+            val localTrack = findLocalTrack(trackToPlay)
 
             try {
-                val db = com.alananasss.kittytune.data.local.AppDatabase.downloadDao
-                val localTrack = db.getTrack(trackToPlay.id)
                 if (localTrack != null && localTrack.localAudioPath.isNotEmpty()) {
                     if (localTrack.localAudioPath.startsWith("exo_cache://")) {
                         val parts = localTrack.localAudioPath.removePrefix("exo_cache://").split("::", limit = 3)
@@ -7307,6 +8026,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                         MusicManager.putDrmToken(trackToPlay.id, resolved.licenseAuthToken)
                         println("DRM token pre-cached for track ${trackToPlay.id}")
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     Logger.e("PlayerViewModel", "Failed to resolve stream for track ${trackToPlay.id}: ${e.message}")
                 }
@@ -7320,42 +8041,22 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
             if (resolvedUrl == null) {
                 withContext(Dispatchers.Main) {
-                    MusicManager.cancelCrossfade()
-                    MusicManager.stop()
-                    currentStreamSource = trackToPlay.source
-                    MusicManager.isLoadingTrack = false
-                    if (!com.alananasss.kittytune.utils.NetworkUtils.isInternetAvailable()) {
-                        isLoading = true
-                        isPlaying = false
-                        viewModelScope.launch(Dispatchers.IO) {
-                            while (!com.alananasss.kittytune.utils.NetworkUtils.isInternetAvailable()) {
-                                delay(2000)
-                            }
-                            withContext(Dispatchers.Main) {
-                                if (currentQueueIndex == index) {
-                                    playRobustly(index, autoPlay, startPosition, allowSkipOnFailure, isCrossfade)
-                                }
-                            }
-                        }
-                    } else {
-                        isLoading = false
-                        isPlaying = false
-                        if (allowSkipOnFailure) playNext(manual = false, ignoreRepeatOne = true, autoPlay = autoPlay)
+                    if (currentQueueIndex == index && currentTrack?.playbackKey() == selectedKey) {
+                        reportPlaybackFailure(trackToPlay)
                     }
                 }
                 return@launch
             }
 
-            val newMediaItem = buildMediaItem(trackToPlay, null, resolvedUrl, offlineKeySetId, resolvedMimeType)
+            val artwork = localTrack?.savedArtworkUri()
+            val playbackTrack = if (artwork == trackToPlay.localArtworkUri) trackToPlay else trackToPlay.copy(localArtworkUri = artwork)
+            val newMediaItem = buildMediaItem(playbackTrack, null, resolvedUrl, offlineKeySetId, resolvedMimeType)
 
             withContext(Dispatchers.Main) {
                 try {
                     // The resolution above can outlive a quick skip. Never let a stale result
                     // overwrite the track that is selected now.
-                    if (currentQueueIndex != index || currentTrack?.id != trackToPlay.id) {
-                        MusicManager.cancelCrossfade()
-                        return@withContext
-                    }
+                    if (currentQueueIndex != index || currentTrack?.playbackKey() != selectedKey) return@withContext
                     currentStreamSource = finalStreamSource
                     queueChunkingJob?.cancel()
 
@@ -7383,20 +8084,45 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
 
                     MusicManager.applyEffects(effectsState)
                     preloadNextTrack(index + 1)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
-                    e.printStackTrace()
-                    MusicManager.cancelCrossfade()
-                    MusicManager.stop()
-                    isLoading = false
-                    isPlaying = false
-                    MusicManager.isLoadingTrack = false
+                    Logger.w("PlayerViewModel", "Could not prepare ${trackToPlay.id}: ${e.message}")
+                    reportPlaybackFailure(trackToPlay)
                 }
             }
         }
     }
 
+    private fun reportPlaybackFailure(track: Track) {
+        if (currentTrack?.playbackKey() != track.playbackKey() ||
+            com.alananasss.kittytune.core.AppInstance.isShuttingDown
+        ) return
+        failedPlaybackKey = track.playbackKey()
+        playWhenReady = false
+        MusicManager.playWhenReadyRequested = false
+        player.playWhenReady = false
+        MusicManager.stop()
+        MusicManager.isLoadingTrack = false
+        isLoading = false
+        isPlaying = false
+        currentStreamSource = track.source
+        emitUiEvent(str("track_playback_unavailable"))
+        updateMprisMedia()
+    }
+
+    private fun refreshPreloadedNext() {
+        while (player.mediaItemCount > player.currentMediaItemIndex + 1) {
+            player.removeMediaItem(player.mediaItemCount - 1)
+        }
+        preloadNextTrack(currentQueueIndex + 1)
+    }
+
     private fun preloadNextTrack(nextIndex: Int) {
+        preloadJob?.cancel()
         prefetchWarmJob?.cancel()
+        val playingIndex = currentQueueIndex
+        val playingTrack = _queue.getOrNull(playingIndex) ?: return
 
         // Measure the coming tracks' loudness now, so normalization has each one's gain the moment
         // it starts instead of learning it on air.
@@ -7412,6 +8138,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
             com.alananasss.kittytune.data.TrackLoudnessRepository.prefetch(upcoming)
         }
 
+        if (repeatMode == RepeatMode.ONE) return
         val targetIndex = if (nextIndex >= _queue.size) {
             if (repeatMode == RepeatMode.ALL && _queue.isNotEmpty()) 0 else return
         } else nextIndex
@@ -7419,13 +8146,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         val nextTrack = _queue[targetIndex]
         if (com.alananasss.kittytune.data.BlockManager.isBlocked(nextTrack)) return
 
-        viewModelScope.launch(Dispatchers.IO) {
+        preloadJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 var resolvedUrl: String? = null
                 var offlineKeySetId: ByteArray? = null
 
                 val db = com.alananasss.kittytune.data.local.AppDatabase.downloadDao
-                val localTrack = db.getTrack(nextTrack.id)
+                val localTrack = db.getTrack(nextTrack.id)?.takeIf { it.matchesPlayback(nextTrack) }
                 if (localTrack != null && localTrack.localAudioPath.isNotEmpty()) {
                     if (localTrack.localAudioPath.startsWith("exo_cache://")) {
                         val parts = localTrack.localAudioPath.removePrefix("exo_cache://").split("::", limit = 3)
@@ -7451,11 +8178,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
                 if (resolvedUrl != null) {
                     val nextMediaItem = buildMediaItem(nextTrack, null, resolvedUrl, offlineKeySetId, resolvedMimeType)
                     withContext(Dispatchers.Main) {
-                        if (MusicManager.player.mediaItemCount == 1) {
-                            MusicManager.player.addMediaItem(nextMediaItem)
+                        if (isActive && currentQueueIndex == playingIndex &&
+                            _queue.getOrNull(targetIndex) === nextTrack &&
+                            player.currentMediaItem?.track?.playbackKey() == playingTrack.playbackKey() &&
+                            player.mediaItemCount == player.currentMediaItemIndex + 1) {
+                            player.addMediaItem(nextMediaItem)
                         }
                     }
                 }
+                prefetchTrackColors(nextTrack)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -7477,7 +8210,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         // a certain 403 before anything re-resolved. Topping them up costs a cache lookup
         // until one actually lapses.
         prefetchWarmJob = viewModelScope.launch(Dispatchers.IO) {
-            warmUpTrack?.let { warmStreamCache(it) }
+            warmUpTrack?.let {
+                warmStreamCache(it)
+                prefetchTrackColors(it)
+            }
             while (isActive) {
                 delay(PREFETCH_REWARM_INTERVAL_MS)
                 if (!MusicManager.player.isPlaying) continue

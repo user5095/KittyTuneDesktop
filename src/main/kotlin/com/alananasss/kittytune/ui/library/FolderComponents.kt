@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import com.alananasss.kittytune.ui.theme.Switch
@@ -34,6 +35,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import coil3.compose.AsyncImage
+import com.alananasss.kittytune.ui.game.SnakeGameLauncher
+import com.alananasss.kittytune.ui.game.SnakeGameMode
+import com.alananasss.kittytune.ui.game.SnakeGameRequest
 import com.alananasss.kittytune.core.EscapableAlertDialog
 import com.alananasss.kittytune.core.str
 import com.alananasss.kittytune.core.trackTextInput
@@ -695,7 +699,8 @@ fun LibraryPlaylistOptionsDialog(
 
     val primaryColor = MaterialTheme.colorScheme.primary
     val errorColor = MaterialTheme.colorScheme.error
-    val gridItems = remember(playlist, tracks, isItemPinned, isInsideFolder, primaryColor, errorColor, isPlaylistLiked, isFullyDownloaded, isPlaylistDownloading) {
+    val togetherCode by com.alananasss.kittytune.data.together.Together.active.collectAsState()
+    val gridItems = remember(playlist, tracks, isItemPinned, isInsideFolder, primaryColor, errorColor, isPlaylistLiked, isFullyDownloaded, isPlaylistDownloading, togetherCode, isLoadingTracks) {
         mutableListOf<LibraryPlaylistActionItem>().apply {
             if (offerTrackActions) {
                 add(LibraryPlaylistActionItem(Icons.Rounded.PlayArrow, str("btn_play")) {
@@ -710,6 +715,14 @@ fun LibraryPlaylistOptionsDialog(
                 add(LibraryPlaylistActionItem(Icons.AutoMirrored.Rounded.QueueMusic, str("menu_add_queue")) {
                     withTracks { playerViewModel.addToQueue(it); onDismiss() }
                 })
+                togetherCode?.let { code ->
+                    add(LibraryPlaylistActionItem(Icons.Rounded.Groups, str("together_propose_playlist")) {
+                        withTracks {
+                            com.alananasss.kittytune.data.together.Together.proposePlaylist(code, it)
+                            onDismiss()
+                        }
+                    })
+                }
                 add(LibraryPlaylistActionItem(Icons.Default.Add, str("menu_add_playlist")) {
                     withTracks { onDismiss(); playerViewModel.prepareBulkAdd(it) }
                 })
@@ -732,6 +745,14 @@ fun LibraryPlaylistOptionsDialog(
                 add(LibraryPlaylistActionItem(Icons.Rounded.Info, str("menu_playlist_details")) {
                     onDismiss()
                     onShowDetails(playlist)
+                })
+            }
+            if (offerTrackActions) {
+                add(LibraryPlaylistActionItem(Icons.Rounded.SportsEsports, str("game_eat_playlist")) {
+                    withTracks { list ->
+                        onDismiss()
+                        SnakeGameLauncher.launch(SnakeGameRequest(playlist.title.orEmpty(), SnakeGameMode.PLAYLIST, list))
+                    }
                 })
             }
             if (playlist.isRealAlbum && offerTrackActions) {

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import com.alananasss.kittytune.ui.common.ScrollableLazyColumn as LazyColumn
+import com.alananasss.kittytune.ui.common.TrackArtistClick
 import com.alananasss.kittytune.ui.common.horizontalMouseSwipe
 import com.alananasss.kittytune.ui.utils.fadedHorizontalEdges
 import androidx.compose.foundation.lazy.LazyRow
@@ -487,7 +488,7 @@ fun GenreDetailScreen(
                                             currentlyPlayingTrack = playerViewModel.uiCurrentTrack,
                                             onClick = { playerViewModel.playPlaylist(popularTracks, absoluteIndex) },
                                             onOptionClick = { playerViewModel.showTrackOptions(track) },
-                                            onArtistClick = { playerViewModel.navigateToTrackArtist(it) }
+                                            onArtistClick = playerViewModel::navigateToTrackArtist
                                         )
                                     }
                                 }
@@ -585,20 +586,15 @@ fun GenreDetailScreen(
 
 @Composable
 fun SectionTitle(title: String, showMore: Boolean = false, onMoreClick: (() -> Unit)? = null) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold
-        )
-        if (showMore && onMoreClick != null) {
-            TextButton(shapes = ButtonDefaults.shapes(), onClick = onMoreClick) { Text(str("btn_see_all")) }
-        }
-    }
+    com.alananasss.kittytune.ui.common.InlineSectionHeader(
+        title = title,
+        titleStyle = MaterialTheme.typography.titleLarge,
+        titleFontWeight = FontWeight.Bold,
+        actionTooltip = str("btn_see_all"),
+        arrowSize = 24.dp,
+        onAction = if (showMore && onMoreClick != null) onMoreClick else null,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+    )
 }
 
 @Composable
@@ -641,7 +637,7 @@ private fun PopularTrackListItem(
     currentlyPlayingTrack: Track?,
     onClick: () -> Unit,
     onOptionClick: () -> Unit,
-    onArtistClick: ((Track) -> Unit)? = null
+    onArtistClick: TrackArtistClick? = null
 ) {
     val isCurrent = currentlyPlayingTrack?.id == track.id
     val titleColor = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface

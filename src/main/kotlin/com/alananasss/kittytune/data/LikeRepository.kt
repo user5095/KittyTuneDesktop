@@ -35,6 +35,7 @@ import java.lang.reflect.Type
  * by nature — playlist ids and the unlike blacklist — and is migrated away on first launch.
  */
 object LikeRepository {
+    private val initialization = com.alananasss.kittytune.core.ProcessInitializer()
     /** Legacy: the whole library as one JSON string, before it moved to the [com.alananasss.kittytune.data.local.LikeDao] table. Kept only to migrate it away. */
     private const val KEY_LIKED_TRACKS = "liked_tracks_full"
     private const val KEY_LIKED_PLAYLISTS = "liked_playlists_ids"
@@ -98,12 +99,14 @@ object LikeRepository {
             UnlikeMark(id, at)
         }
 
+    private val blacklistLock = Any()
+
     private fun writeUnlikeMarks(marks: Collection<UnlikeMark>) =
         putStringSet(KEY_LOCALLY_UNLIKED_IDS, marks.map { "${it.trackId}:${it.atMs}" }.toSet())
 
     private fun addToBlacklist(trackId: Long) = addToBlacklist(listOf(trackId))
 
-    private fun addToBlacklist(trackIds: Collection<Long>) {
+    private fun addToBlacklist(trackIds: Collection<Long>) = synchronized(blacklistLock) {
         if (trackIds.isEmpty()) return
         val ids = trackIds.toSet()
         val kept = readUnlikeMarks().filterNot { it.trackId in ids }
@@ -113,22 +116,22 @@ object LikeRepository {
 
     private fun removeFromBlacklist(trackId: Long) = removeFromBlacklist(listOf(trackId))
 
-    private fun removeFromBlacklist(trackIds: Collection<Long>) {
+    private fun removeFromBlacklist(trackIds: Collection<Long>) = synchronized(blacklistLock) {
         if (trackIds.isEmpty()) return
         val ids = trackIds.toSet()
         writeUnlikeMarks(readUnlikeMarks().filterNot { it.trackId in ids })
     }
 
-    private fun getBlacklist(): Set<Long> {
+    private fun getBlacklist(): Set<Long> = synchronized(blacklistLock) {
         val cutoff = System.currentTimeMillis() - UNLIKE_BLACKLIST_TTL_MS
-        return readUnlikeMarks().filter { it.atMs >= cutoff }.map { it.trackId }.toSet()
+        readUnlikeMarks().filter { it.atMs >= cutoff }.map { it.trackId }.toSet()
     }
 
     /**
      * Drops the entries that no longer suppress anything — expired ones and the untimestamped
      * legacy ones — so the stored set cannot grow without bound and cannot keep hiding a like.
      */
-    private fun pruneBlacklist() {
+    private fun pruneBlacklist() = synchronized(blacklistLock) {
         val stored = getStringSet(KEY_LOCALLY_UNLIKED_IDS)
         if (stored.isEmpty()) return
         val cutoff = System.currentTimeMillis() - UNLIKE_BLACKLIST_TTL_MS
@@ -142,7 +145,7 @@ object LikeRepository {
         }
     }
 
-    fun init() {
+    fun init() = initialization.initialize {
         pruneBlacklist()
         loadFromDb()
 
@@ -242,7 +245,7 @@ object LikeRepository {
         if (toLike.isEmpty()) return 0
 
         val now = System.currentTimeMillis()
-        toLike.forEach { removeFromBlacklist(it.id) }
+        removeFromBlacklist(toLike.map { it.id })
         _likedTracks.update { current ->
             val byId = current.associateBy { it.id }.toMutableMap()
             for (track in toLike) {
@@ -741,19 +744,8 @@ object LikeRepository {
 
     /** Applies the loaded list to [_likedTracks], normalising likedAt and filtering the blacklist. */
     private fun populateFromLoaded(loaded: List<Track>) {
-        val now = System.currentTimeMillis()
-        val maxAllowedTime = now + 86_400_000L
-        val migratedList = loaded.mapIndexed { index, track ->
-            val validLikedAt = track.likedAt?.takeIf { it in 1..maxAllowedTime }
-            if (validLikedAt == null) {
-                track.copy(likedAt = now - (index * 1000))
-            } else {
-                track.copy(likedAt = validLikedAt)
-            }
-        }
-
-        val blacklist = getBlacklist()
-        _likedTracks.value = migratedList.filter { !blacklist.contains(it.id) }
+        val restored = prepareStoredLikes(loaded, getBlacklist(), System.currentTimeMillis())
+        _likedTracks.value = restored.tracks
         isReady = true
 
         val savedPlaylistIds = getStringSet(KEY_LIKED_PLAYLISTS).mapNotNull { it.toLongOrNull() }.toSet()

@@ -1,4 +1,6 @@
 import com.alananasss.kittytune.data.local.PlayerPreferences
+import com.alananasss.kittytune.ui.profile.SettingsSubPage
+import com.alananasss.kittytune.ui.profile.buildSettingsSearchCatalog
 import org.junit.Test
 import java.io.File
 import kotlin.test.assertEquals
@@ -85,14 +87,8 @@ class HomeScreenCardsSettingsTest {
             homeContentSource.contains("if (showHomeMyWave)"),
             "HomeContent must conditionally render MyWaveCard",
         )
-        assertTrue(
-            homeContentSource.contains("if (showHomeCharts)"),
-            "HomeContent must conditionally render HomeChartSection",
-        )
-        assertTrue(
-            homeContentSource.contains("LaunchedEffect(showHomeCharts)"),
-            "HomeContent must not load the chart preview while the section is hidden",
-        )
+        val guardedChart = Regex("""if \(showHomeCharts\) \{\s*item\(key = "chart"\) \{\s*[\w.]*HomeChartSection\(""")
+        assertTrue(guardedChart.containsMatchIn(homeContentSource), "The chart must only be composed and loaded when enabled")
     }
 
     @Test
@@ -127,24 +123,10 @@ class HomeScreenCardsSettingsTest {
 
     @Test
     fun `settings search catalog includes home screen cards items`() {
-        val settingsSource = File("src/main/kotlin/com/alananasss/kittytune/ui/profile/SettingsScreen.kt").readText()
-
-        assertTrue(
-            settingsSource.contains("highlightKey = \"pref_home_listening_stats\""),
-            "getSearchableSettings must include pref_home_listening_stats",
-        )
-        assertTrue(
-            settingsSource.contains("highlightKey = \"pref_home_your_mix\""),
-            "getSearchableSettings must include pref_home_your_mix",
-        )
-        assertTrue(
-            settingsSource.contains("highlightKey = \"pref_home_my_wave\""),
-            "getSearchableSettings must include pref_home_my_wave",
-        )
-        assertTrue(
-            settingsSource.contains("highlightKey = \"pref_home_charts\""),
-            "getSearchableSettings must include pref_home_charts",
-        )
+        val themeTargets = buildSettingsSearchCatalog("Windows").filter { it.place == SettingsSubPage.THEMES.place }
+            .map { it.highlightKey }.toSet()
+        assertTrue(themeTargets.containsAll(listOf("pref_home_listening_stats", "pref_home_your_mix",
+            "pref_home_my_wave", "pref_home_charts")))
     }
 
     @Test

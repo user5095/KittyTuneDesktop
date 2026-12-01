@@ -5,6 +5,7 @@ import com.alananasss.kittytune.ui.player.AudioEffectsState
 import com.alananasss.kittytune.ui.player.EqualizerState
 import com.alananasss.kittytune.utils.Logger
 import com.alananasss.kittytune.utils.SignedUrl
+import com.alananasss.kittytune.data.YoutubeAudioResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
@@ -43,7 +44,7 @@ class AudioEngine(private val isolated: Boolean = false) {
     var onStateChanged: ((State) -> Unit)? = null
     var onPlayingChanged: ((Boolean) -> Unit)? = null
 
-    /** Called on the decoder thread whenever a stream is opened, with what it actually carries. */
+    /** Reports changes to the opened stream's format, including a bitrate learned during playback. */
     var onSourceFormat: ((SourceAudioFormat?) -> Unit)? = null
 
     /** What the open stream carries (codec, rate, depth...), or null before one is opened. */
@@ -68,6 +69,7 @@ class AudioEngine(private val isolated: Boolean = false) {
     private var decodedPositionMs = 0L
 
     val positionMs: Long get() = seekRequest.get()?.positionMs ?: decodedPositionMs
+    internal val isSeekPending: Boolean get() = seekRequest.get()?.warmUp == false
 
     @Volatile
     var durationMs: Long = 0L
@@ -76,39 +78,97 @@ class AudioEngine(private val isolated: Boolean = false) {
     private val outputSampleRate = 44100
     private val outputChannels = 2
 
-    private val fx = FxAudioProcessor()
-    private val equalizer = EqualizerAudioProcessor()
-    private val reverb = ReverbAudioProcessor()
-    private val eightD = EightDAudioProcessor()
-    private val earrape = EarrapeAudioProcessor()
-    private val normalization = NormalizationAudioProcessor()
-    private val mono = MonoAudioProcessor()
-    private val vintageMp3 = VintageMp3AudioProcessor()
-    private val vocalRemover = VocalRemoverAudioProcessor()
-    private val vocalBoost = VocalBoostAudioProcessor()
-    private val flanger = FlangerAudioProcessor()
-    private val partyNextDoor = PartyNextDoorAudioProcessor()
-    private val superWide = SuperWideAudioProcessor()
-    private val vinylLoFi = VinylLoFiAudioProcessor()
-    private val phaser = PhaserAudioProcessor()
-    private val megaphone = MegaphoneRadioAudioProcessor()
-    private val robotVocoder = RobotVocoderAudioProcessor()
-    private val chorus = ChorusAudioProcessor()
-    private val underwater = UnderwaterAudioProcessor()
-    private val tranceGate = TranceGateAudioProcessor()
-    private val pingPongDelay = PingPongDelayAudioProcessor()
-    private val chiptune = ChiptuneAudioProcessor()
-    private val shimmerReverb = ShimmerReverbAudioProcessor()
-    private val rotarySpeaker = RotarySpeakerAudioProcessor()
-    private val tapeSaturation = TapeSaturationAudioProcessor()
-    private val subOctaver = SubOctaverAudioProcessor()
-    private val emptyMall = EmptyMallAudioProcessor()
-    private val gramophone = GramophoneAudioProcessor()
-    private val reverseEcho = ReverseEchoAudioProcessor()
-    private val stadium = StadiumAudioProcessor()
-    private val walkman = CassetteWalkmanAudioProcessor()
-    private val asmrVocal = AsmrVocalAudioProcessor()
-    private val nightDrive = NightDriveAudioProcessor()
+    private class EffectNodes {
+        val fx = FxAudioProcessor()
+        val equalizer = EqualizerAudioProcessor()
+        val reverb = ReverbAudioProcessor()
+        val eightD = EightDAudioProcessor()
+        val earrape = EarrapeAudioProcessor()
+        val normalization = NormalizationAudioProcessor()
+        val mono = MonoAudioProcessor()
+        val vintageMp3 = VintageMp3AudioProcessor()
+        val vocalRemover = VocalRemoverAudioProcessor()
+        val vocalBoost = VocalBoostAudioProcessor()
+        val flanger = FlangerAudioProcessor()
+        val partyNextDoor = PartyNextDoorAudioProcessor()
+        val superWide = SuperWideAudioProcessor()
+        val vinylLoFi = VinylLoFiAudioProcessor()
+        val phaser = PhaserAudioProcessor()
+        val megaphone = MegaphoneRadioAudioProcessor()
+        val robotVocoder = RobotVocoderAudioProcessor()
+        val chorus = ChorusAudioProcessor()
+        val underwater = UnderwaterAudioProcessor()
+        val tranceGate = TranceGateAudioProcessor()
+        val pingPongDelay = PingPongDelayAudioProcessor()
+        val chiptune = ChiptuneAudioProcessor()
+        val shimmerReverb = ShimmerReverbAudioProcessor()
+        val rotarySpeaker = RotarySpeakerAudioProcessor()
+        val tapeSaturation = TapeSaturationAudioProcessor()
+        val subOctaver = SubOctaverAudioProcessor()
+        val emptyMall = EmptyMallAudioProcessor()
+        val gramophone = GramophoneAudioProcessor()
+        val reverseEcho = ReverseEchoAudioProcessor()
+        val stadium = StadiumAudioProcessor()
+        val walkman = CassetteWalkmanAudioProcessor()
+        val asmrVocal = AsmrVocalAudioProcessor()
+        val nightDrive = NightDriveAudioProcessor()
+    }
+
+    // Share the lazy initializer lock with track metadata writers so the first block sees their latest values.
+    private val effectStateLock = Any()
+    private var vocalTrackId: Long? = null
+    private var vocalPositionMs = 0L
+    private var trackLoudness: Pair<Float, Float>? = null
+    private val effectNodes = lazy(effectStateLock) {
+        EffectNodes().apply {
+            vocalRemover.setTrack(vocalTrackId)
+            vocalBoost.setTrack(vocalTrackId)
+            vocalRemover.seekToPositionMs(vocalPositionMs)
+            vocalBoost.seekToPositionMs(vocalPositionMs)
+            trackLoudness?.let { (lufs, peak) -> normalization.setTrackLoudness(lufs, peak) }
+        }
+    }
+
+    private fun seekVocalProcessors(positionMs: Long) = synchronized(effectStateLock) {
+        vocalPositionMs = positionMs
+        if (effectNodes.isInitialized()) {
+            vocalRemover.seekToPositionMs(positionMs)
+            vocalBoost.seekToPositionMs(positionMs)
+        }
+    }
+    private val fx get() = effectNodes.value.fx
+    private val equalizer get() = effectNodes.value.equalizer
+    private val reverb get() = effectNodes.value.reverb
+    private val eightD get() = effectNodes.value.eightD
+    private val earrape get() = effectNodes.value.earrape
+    private val normalization get() = effectNodes.value.normalization
+    private val mono get() = effectNodes.value.mono
+    private val vintageMp3 get() = effectNodes.value.vintageMp3
+    private val vocalRemover get() = effectNodes.value.vocalRemover
+    private val vocalBoost get() = effectNodes.value.vocalBoost
+    private val flanger get() = effectNodes.value.flanger
+    private val partyNextDoor get() = effectNodes.value.partyNextDoor
+    private val superWide get() = effectNodes.value.superWide
+    private val vinylLoFi get() = effectNodes.value.vinylLoFi
+    private val phaser get() = effectNodes.value.phaser
+    private val megaphone get() = effectNodes.value.megaphone
+    private val robotVocoder get() = effectNodes.value.robotVocoder
+    private val chorus get() = effectNodes.value.chorus
+    private val underwater get() = effectNodes.value.underwater
+    private val tranceGate get() = effectNodes.value.tranceGate
+    private val pingPongDelay get() = effectNodes.value.pingPongDelay
+    private val chiptune get() = effectNodes.value.chiptune
+    private val shimmerReverb get() = effectNodes.value.shimmerReverb
+    private val rotarySpeaker get() = effectNodes.value.rotarySpeaker
+    private val tapeSaturation get() = effectNodes.value.tapeSaturation
+    private val subOctaver get() = effectNodes.value.subOctaver
+    private val emptyMall get() = effectNodes.value.emptyMall
+    private val gramophone get() = effectNodes.value.gramophone
+    private val reverseEcho get() = effectNodes.value.reverseEcho
+    private val stadium get() = effectNodes.value.stadium
+    private val walkman get() = effectNodes.value.walkman
+    private val asmrVocal get() = effectNodes.value.asmrVocal
+    private val nightDrive get() = effectNodes.value.nightDrive
     val automixDuck = com.alananasss.kittytune.audio.automix.AutomixDuckAudioProcessor()
 
     /** The Mix transitions' sweep filter (RISE high-pass, WAVE band-pass, a Custom seam's filter legs). */
@@ -141,30 +201,55 @@ class AudioEngine(private val isolated: Boolean = false) {
      */
     val silenceSkip = com.alananasss.kittytune.audio.silence.SilenceSkipAudioProcessor()
 
-    private val chain: List<AudioProcessor> = listOfNotNull(
-        aiDetection.takeUnless { isolated },
-        liveBeatTap,
-        silenceSkip,
-        automixDuck,
-        mixSweep,
-        transitionSweep,
-        transitionEffects,
-        fx, equalizer, reverb, eightD, earrape, normalization, mono,
-        vintageMp3, vocalRemover, vocalBoost, flanger, partyNextDoor,
-        superWide, vinylLoFi, phaser, megaphone, robotVocoder, chorus,
-        underwater, tranceGate, pingPongDelay, chiptune, shimmerReverb,
-        rotarySpeaker, tapeSaturation, subOctaver, emptyMall, gramophone,
-        reverseEcho, stadium, walkman, asmrVocal, nightDrive
-    )
-    private val stretcher = TimeStretcher(outputSampleRate, outputChannels)
+    // An empty list marks release, including a graph still being configured on the decoder.
+    private val initializedDsp = AtomicReference<List<AudioProcessor>?>(null)
+    private val chain: List<AudioProcessor> by lazy {
+        listOfNotNull(
+            aiDetection.takeUnless { isolated },
+            liveBeatTap,
+            silenceSkip,
+            automixDuck,
+            mixSweep,
+            transitionSweep,
+            transitionEffects,
+            fx, equalizer, reverb, eightD, earrape, normalization, mono,
+            vintageMp3, vocalRemover, vocalBoost, flanger, partyNextDoor,
+            superWide, vinylLoFi, phaser, megaphone, robotVocoder, chorus,
+            underwater, tranceGate, pingPongDelay, chiptune, shimmerReverb,
+            rotarySpeaker, tapeSaturation, subOctaver, emptyMall, gramophone,
+            reverseEcho, stadium, walkman, asmrVocal, nightDrive
+        ).also { processors ->
+            try {
+                val format = AudioFormat(outputSampleRate, outputChannels)
+                processors.forEach { it.configure(format) }
+                if (!initializedDsp.compareAndSet(null, processors)) {
+                    throw InterruptedException("Audio engine released while preparing DSP")
+                }
+            } catch (failure: Throwable) {
+                processors.forEach { runCatching { it.reset() } }
+                throw failure
+            }
+        }
+    }
+    private val stretcherState = lazy { TimeStretcher(outputSampleRate, outputChannels) }
+    private val stretcher get() = stretcherState.value
 
     /**
      * Catches the inter-sample overshoot lossy decoders leave above full scale, before
      * the 16-bit conversion turns it into flat-topped crackle. See [PeakLimiter].
      */
-    private val limiter = PeakLimiter(outputSampleRate, outputChannels)
+    private val limiterState = lazy { PeakLimiter(outputSampleRate, outputChannels) }
+    private val limiter get() = limiterState.value
 
-    private var effects = AudioEffectsState()
+    private data class DspSettings(
+        val effects: AudioEffectsState = AudioEffectsState(),
+        val equalizer: EqualizerState? = null,
+        val speed: Float = 1f,
+        val pitch: Float = 1f,
+    )
+
+    private val dspSettings = AtomicReference(DspSettings())
+    private var appliedDspSettings: DspSettings? = null
 
     @Volatile
     private var volume: Float = 1f
@@ -226,8 +311,6 @@ class AudioEngine(private val isolated: Boolean = false) {
     private var sourceAnalysisPending = false
 
     init {
-        val fmt = AudioFormat(outputSampleRate, outputChannels)
-        chain.forEach { it.configure(fmt) }
         aiDetection.setPreferences(PlayerPreferences())
         if (!isolated && !com.alananasss.kittytune.audio.ai.AiDetectionManager.isModelLoaded() &&
             com.alananasss.kittytune.audio.ai.AiDetectionManager.isModelReady() &&
@@ -251,21 +334,26 @@ class AudioEngine(private val isolated: Boolean = false) {
         // mirroring the Android MusicManager resetForNewTrack + resetResult pair.
         aiDetection.resetForNewTrack()
         if (!isolated) com.alananasss.kittytune.audio.ai.AiDetectionManager.resetResult()
-        vocalRemover.setTrack(trackId)
-        vocalBoost.setTrack(trackId)
+        synchronized(effectStateLock) {
+            vocalTrackId = trackId
+            if (effectNodes.isInitialized()) {
+                vocalRemover.setTrack(trackId)
+                vocalBoost.setTrack(trackId)
+            }
+            seekVocalProcessors(startPositionMs.coerceAtLeast(0L))
+        }
         if (trackId != null && !isolated) {
             com.alananasss.kittytune.audio.ai.karaoke.KaraokeManager.notifyTrackChanged(trackId)
         }
         currentUrl = url
         currentHeaders = headers
+        clearSourceFormat()
         decodedPositionMs = startPositionMs
         durationMs = 0L
         liveBeat.onFlush(startPositionMs.toDouble())
         seekRequest.set(startPositionMs.takeIf { it > 0L }?.let { SeekRequest(it) })
         if (startPositionMs > 0) {
             aiDetection.notifySeek(startPositionMs)
-            vocalRemover.seekToPositionMs(startPositionMs)
-            vocalBoost.seekToPositionMs(startPositionMs)
         }
         Logger.e("AudioEngine", "setMediaItem called with url: $url")
 
@@ -481,8 +569,7 @@ class AudioEngine(private val isolated: Boolean = false) {
         val coerced = ms.coerceAtLeast(0)
         seekRequest.set(SeekRequest(coerced))
         aiDetection.notifySeek(coerced)
-        vocalRemover.seekToPositionMs(coerced)
-        vocalBoost.seekToPositionMs(coerced)
+        seekVocalProcessors(coerced)
     }
 
     fun setVolume(v: Float) {
@@ -509,26 +596,32 @@ class AudioEngine(private val isolated: Boolean = false) {
         val l = line ?: return positionMs
         val bytesPerSecond = outputSampleRate * outputChannels * 2
         val queuedBytes = runCatching { (l.bufferSize - l.available()).coerceAtLeast(0) }.getOrDefault(0)
-        val queuedSamples = queuedBytes / 2 + runCatching { stretcher.available() }.getOrDefault(0)
+        val queuedSamples = queuedBytes / 2 + if (stretcherState.isInitialized()) stretcher.available() else 0
         val queuedMs = queuedSamples * 1000L / (bytesPerSecond / 2)
         return (positionMs - queuedMs).coerceAtLeast(0L)
     }
 
-    fun setTrackLoudness(lufs: Float, truePeakDb: Float = 0f) {
-        normalization.setTrackLoudness(lufs, truePeakDb)
+    fun setTrackLoudness(lufs: Float, truePeakDb: Float = 0f) = synchronized(effectStateLock) {
+        trackLoudness = lufs to truePeakDb
+        if (effectNodes.isInitialized()) normalization.setTrackLoudness(lufs, truePeakDb)
     }
 
     /** For a loudness learnt while the track already plays: glides rather than resets. */
-    fun updateTrackLoudness(lufs: Float, truePeakDb: Float = 0f) {
-        normalization.updateTrackLoudness(lufs, truePeakDb)
+    fun updateTrackLoudness(lufs: Float, truePeakDb: Float = 0f) = synchronized(effectStateLock) {
+        trackLoudness = lufs to truePeakDb
+        if (effectNodes.isInitialized()) normalization.updateTrackLoudness(lufs, truePeakDb)
     }
 
-    fun clearTrackLoudness() {
-        normalization.clearTrackLoudness()
+    fun clearTrackLoudness() = synchronized(effectStateLock) {
+        trackLoudness = null
+        if (effectNodes.isInitialized()) normalization.clearTrackLoudness()
     }
 
-    fun getIntegratedLoudness(): Float = normalization.getIntegratedLoudness()
-    fun getMaxTruePeakDb(): Float = normalization.getMaxTruePeakDb()
+    fun getIntegratedLoudness(): Float =
+        if (effectNodes.isInitialized()) normalization.getIntegratedLoudness() else -70f
+
+    fun getMaxTruePeakDb(): Float =
+        if (effectNodes.isInitialized()) normalization.getMaxTruePeakDb() else -120f
 
     @Synchronized
     fun stop() {
@@ -537,11 +630,26 @@ class AudioEngine(private val isolated: Boolean = false) {
         if (!isolated) com.alananasss.kittytune.audio.ai.AiDetectionManager.resetResult()
         currentUrl = null
         currentHeaders = emptyMap()
+        clearSourceFormat()
         sourceAnalysisPending = false
         decodedPositionMs = 0L
         durationMs = 0L
         seekRequest.set(null)
         setState(State.IDLE)
+    }
+
+    /** The badge describes what is playing: never the previous track while the next one opens or after it failed. */
+    private fun clearSourceFormat() {
+        if (sourceFormat == null) return
+        sourceFormat = null
+        onSourceFormat?.invoke(null)
+    }
+
+    @Synchronized
+    private fun publishSourceFormat(workerId: Long, format: SourceAudioFormat?) {
+        if (stopFlag || activeWorkerId != workerId || sourceFormat == format) return
+        sourceFormat = format
+        onSourceFormat?.invoke(format)
     }
 
     fun release() {
@@ -557,28 +665,39 @@ class AudioEngine(private val isolated: Boolean = false) {
         // chain, which keeps native DSP state (normalisation handle, ebur128 histograms)
         // allocated. Every crossfade releases an engine, so without this reset each
         // played track leaked ~0.4 MB of native memory (issue #66: 500 MB -> 1 GB+).
-        chain.forEach { runCatching { it.reset() } }
+        initializedDsp.getAndSet(emptyList())?.forEach { runCatching { it.reset() } }
         scope.coroutineContext[Job]?.cancel()
         com.alananasss.kittytune.utils.NativeMemoryManager.trim()
     }
 
     fun onKaraokeStemReady(trackId: Long) {
-        val curId = vocalRemover.getCurrentTrackId() ?: vocalBoost.getCurrentTrackId()
-        if (curId == trackId || curId == null) {
-            vocalRemover.setTrack(trackId)
-            vocalBoost.setTrack(trackId)
-            val prefs = com.alananasss.kittytune.data.local.PlayerPreferences()
-            val isAiMode = prefs.karaokeEngineMode == com.alananasss.kittytune.data.local.KaraokeEngineMode.MEL_BAND_ROFORMER
-            vocalRemover.setKaraokeAiMode(isAiMode)
-            vocalBoost.setKaraokeAiMode(isAiMode)
-            com.alananasss.kittytune.audio.ai.karaoke.KaraokeManager.loadStemSync(trackId)
-            vocalRemover.seekToPositionMs(positionMs)
-            vocalBoost.seekToPositionMs(positionMs)
+        synchronized(effectStateLock) {
+            if (released || (vocalTrackId != null && vocalTrackId != trackId)) return
+            vocalTrackId = trackId
+            if (effectNodes.isInitialized()) {
+                vocalRemover.setTrack(trackId)
+                vocalBoost.setTrack(trackId)
+                val prefs = com.alananasss.kittytune.data.local.PlayerPreferences()
+                val isAiMode = prefs.karaokeEngineMode == com.alananasss.kittytune.data.local.KaraokeEngineMode.MEL_BAND_ROFORMER
+                vocalRemover.setKaraokeAiMode(isAiMode)
+                vocalBoost.setKaraokeAiMode(isAiMode)
+            }
+        }
+        com.alananasss.kittytune.audio.ai.karaoke.KaraokeManager.loadStemSync(trackId)
+        synchronized(effectStateLock) {
+            if (!released && vocalTrackId == trackId) seekVocalProcessors(positionMs)
         }
     }
 
     fun applyEffects(state: AudioEffectsState) {
-        effects = state
+        // Callers can resubmit the same state after changing the separate karaoke preference.
+        val snapshot = state.copy()
+        dspSettings.updateAndGet {
+            it.copy(effects = snapshot, speed = state.speed, pitch = if (state.isPitchEnabled) state.speed else 1f)
+        }
+    }
+
+    private fun applyEffectsNow(state: AudioEffectsState) {
         fx.setEffects(state.isMuffledEnabled, state.isBassBoostEnabled)
         fx.setBassBoostGain(state.bassBoostIntensity)
         fx.setMuffledCutoff(state.muffledIntensity)
@@ -698,20 +817,17 @@ class AudioEngine(private val isolated: Boolean = false) {
         nightDrive.setCabinWidth(state.nightDriveCabin)
         nightDrive.setRoadRumble(state.nightDriveRoad)
 
-        val pitch = if (state.isPitchEnabled) state.speed else 1f
-        stretcher.setParameters(state.speed, pitch)
-
         limiter.setCeiling(peakLimiterCeilingFor(state))
     }
 
-    @Volatile
-    private var equalizerEnabled = false
 
     /**
      * The engine's processing stages in signal order, each with whether it is acting on the sound right now:
      * the audio-path diagnostics show it live.
      */
     fun dspStages(): List<Pair<String, Boolean>> {
+        val settings = dspSettings.get()
+        val effects = settings.effects
         val mixing = com.alananasss.kittytune.audio.automix.AutomixManager.isAutomixing.value
         val fxOn = effectToggles.any { runCatching { it.invoke(effects) == true }.getOrDefault(false) }
         return listOf(
@@ -722,7 +838,7 @@ class AudioEngine(private val isolated: Boolean = false) {
             "Automix · bass duck" to mixing,
             "Automix · sweep filter" to mixing,
             "Player FX" to fxOn,
-            "Equalizer" to equalizerEnabled,
+            "Equalizer" to (settings.equalizer?.isEnabled == true),
             "LUFS normalization" to effects.isNormalizationEnabled,
             "Time stretch" to (effects.speed != 1f),
             "Peak limiter" to true,
@@ -730,7 +846,11 @@ class AudioEngine(private val isolated: Boolean = false) {
     }
 
     fun applyEqualizer(state: EqualizerState) {
-        equalizerEnabled = state.isEnabled
+        val snapshot = state.copy(bandGainsDb = state.bandGainsDb.toList())
+        dspSettings.updateAndGet { it.copy(equalizer = snapshot) }
+    }
+
+    private fun applyEqualizerNow(state: EqualizerState) {
         equalizer.setParameters(
             enabled = state.isEnabled,
             preampDb = state.preampDb,
@@ -758,11 +878,14 @@ class AudioEngine(private val isolated: Boolean = false) {
     }
 
     fun setStretcherRatio(tempoRatio: Float, pitchRatio: Float) {
-        val baseSpeed = effects.speed
-        val basePitch = if (effects.isPitchEnabled) baseSpeed else 1f
-        val adjSpeed = (baseSpeed * tempoRatio).coerceIn(0.5f, 2.0f)
-        val adjPitch = (basePitch * pitchRatio).coerceIn(0.5f, 2.0f)
-        stretcher.setParameters(adjSpeed, adjPitch)
+        dspSettings.updateAndGet { settings ->
+            val baseSpeed = settings.effects.speed
+            val basePitch = if (settings.effects.isPitchEnabled) baseSpeed else 1f
+            settings.copy(
+                speed = (baseSpeed * tempoRatio).coerceIn(0.5f, 2.0f),
+                pitch = (basePitch * pitchRatio).coerceIn(0.5f, 2.0f),
+            )
+        }
     }
 
 
@@ -792,6 +915,7 @@ class AudioEngine(private val isolated: Boolean = false) {
     }
 
     private fun createGrabber(workerId: Long, targetUrl: String, headers: Map<String, String>, startPositionMs: Long = 0L): FFmpegFrameGrabber {
+        val streamHeaders = YoutubeAudioResolver.requestHeaders(targetUrl).ifEmpty { headers }
         val isHls = targetUrl.contains(".m3u8")
         if (isHls) {
             val (cached, token) = synchronized(this) {
@@ -801,7 +925,7 @@ class AudioEngine(private val isolated: Boolean = false) {
             var adapter = cached
             if (adapter == null || adapter.playlistUrl != targetUrl) {
                 adapter?.retire()
-                adapter = HlsStreamAdapter(targetUrl, headers, refreshPlaylistUrl = ::reResolveUrl).also {
+                adapter = HlsStreamAdapter(targetUrl, streamHeaders, refreshPlaylistUrl = ::reResolveUrl).also {
                     it.licenseToken = token
                 }
                 val opened = adapter
@@ -815,7 +939,7 @@ class AudioEngine(private val isolated: Boolean = false) {
                     throw e
                 }
             }
-            startSourceAnalysis(workerId, targetUrl, headers, adapter)
+            startSourceAnalysis(workerId, targetUrl, streamHeaders, adapter)
             // A maximum size of 0 reads the fragments in order and nothing else. javacv's default treats the stream as
             // seekable: it keeps every byte read in memory, and FFmpeg asking for the stream's size made it read to
             // the end first, so a track only started once all of it had been downloaded, the longer the slower
@@ -833,10 +957,10 @@ class AudioEngine(private val isolated: Boolean = false) {
                 sampleMode = FrameGrabber.SampleMode.FLOAT
             }
         } else {
-            startSourceAnalysis(workerId, targetUrl, headers, null)
+            startSourceAnalysis(workerId, targetUrl, streamHeaders, null)
             return FFmpegFrameGrabber(targetUrl).apply {
-                if (headers.isNotEmpty()) {
-                    val headerBlob = headers.entries.joinToString("\r\n") { "${it.key}: ${it.value}" }
+                if (streamHeaders.isNotEmpty()) {
+                    val headerBlob = streamHeaders.entries.joinToString("\r\n") { "${it.key}: ${it.value}" }
                     setOption("headers", headerBlob + "\r\n")
                 }
                 if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
@@ -966,6 +1090,16 @@ class AudioEngine(private val isolated: Boolean = false) {
         var grabber: FFmpegFrameGrabber? = null
         var localLine: SourceDataLine? = null
         var activeUrl = url
+        var awaitingFragmentBitrate: HlsStreamAdapter? = null
+
+        fun publishOpenFormat(opened: FFmpegFrameGrabber) {
+            val adapter = hlsAdapter?.takeIf { it.playlistUrl == activeUrl && it.hasInitSegment }
+            val bitrate = adapter?.fragmentBitrateBps
+            val format = SourceAudioFormat.of(opened, bitrate)
+            awaitingFragmentBitrate = adapter?.takeIf { bitrate == 0L && format != null }
+            publishSourceFormat(workerId, format)
+        }
+
         try {
             // The URL may have been signed long before we got here — a queue prefetch that sat
             // through a whole track, a restored session — and SoundCloud's signature only lasts
@@ -994,8 +1128,7 @@ class AudioEngine(private val isolated: Boolean = false) {
 
             if (stopFlag || activeWorkerId != workerId) return
 
-            sourceFormat = SourceAudioFormat.of(grabber)
-            onSourceFormat?.invoke(sourceFormat)
+            publishOpenFormat(grabber)
 
             // Only trust the adapter's duration while it actually describes what we opened: a
             // re-resolve can hand back a progressive URL where the playlist used to be.
@@ -1013,6 +1146,7 @@ class AudioEngine(private val isolated: Boolean = false) {
             setState(State.READY)
 
             val outBuf = ShortArray(8192)
+            var decodedAudio = false
 
             while (!stopFlag && activeWorkerId == workerId) {
                 if (pendingDeviceSwap) {
@@ -1046,6 +1180,7 @@ class AudioEngine(private val isolated: Boolean = false) {
 
                     var seekOk = false
                     var seekFrame: Frame? = null
+                    val previousGrabber = grabber
                     if (!urlExpired) try {
                         if (isHls) {
                             grabber?.releaseUnlockedQuietly()
@@ -1094,7 +1229,7 @@ class AudioEngine(private val isolated: Boolean = false) {
                         Logger.e("AudioEngine", "Seek reached end of stream at $seek ms (duration=$durationMs ms). Ending track.")
                         drainStretcher(outBuf, localLine)
                         if (seekRequest.get() != null || stopFlag || activeWorkerId != workerId) continue
-                        setStateAsync(State.ENDED)
+                        setStateAsync(State.ENDED, workerId)
                         break
                     }
 
@@ -1109,6 +1244,7 @@ class AudioEngine(private val isolated: Boolean = false) {
                             if (ts >= targetTimestamp - 25_000L || (lastTs != Long.MIN_VALUE && ts <= lastTs)) {
                                 val samples = f.samples
                                 if (samples != null) {
+                                    decodedAudio = true
                                     pushFrame(samples, f.audioChannels)
                                 }
                                 break
@@ -1125,6 +1261,7 @@ class AudioEngine(private val isolated: Boolean = false) {
                             if (droppedCount > 1500) {
                                 val samples = f?.samples
                                 if (samples != null) {
+                                    decodedAudio = true
                                     pushFrame(samples, f.audioChannels)
                                 }
                                 break
@@ -1133,13 +1270,13 @@ class AudioEngine(private val isolated: Boolean = false) {
                     }
 
                     if (!isCurrentSeek()) continue
+                    if (seekOk && grabber != null && grabber !== previousGrabber) publishOpenFormat(grabber)
                     decodedPositionMs = seek
                     aiDetection.notifySeek(seek)
-                    vocalRemover.seekToPositionMs(seek)
-                    vocalBoost.seekToPositionMs(seek)
-                    stretcher.flush()
-                    limiter.flush()
-                    chain.forEach { it.flush() }
+                    seekVocalProcessors(seek)
+                    if (stretcherState.isInitialized()) stretcher.flush()
+                    if (limiterState.isInitialized()) limiter.flush()
+                    initializedDsp.get()?.forEach { it.flush() }
                     liveBeat.onFlush(seek.toDouble())
                     localLine?.flush()
                     if (!seekRequest.compareAndSet(request, null)) continue
@@ -1175,51 +1312,62 @@ class AudioEngine(private val isolated: Boolean = false) {
 
                 if (frame == null) {
                     if (!stopFlag && activeWorkerId == workerId) {
-                        val isNearEnd = (durationMs > 0 && positionMs >= durationMs - 3000L) || (durationMs == 0L)
+                        val isNearEnd = decodedAudio && (durationMs == 0L || positionMs >= durationMs - 3000L)
                         if (isNearEnd) {
                             drainStretcher(outBuf, localLine)
-                            setStateAsync(State.ENDED)
+                            setStateAsync(State.ENDED, workerId)
                             break
                         } else {
                             Logger.e(
                                 "AudioEngine",
                                 "Premature EOF/error at $positionMs ms (duration=$durationMs ms). Recovering stream..."
                             )
-                            val recovered = recoverStream(
+                            val (opened, recoveredUrl) = recoverStream(
                                 workerId,
                                 grabber, activeUrl, headers, decodedPositionMs,
+                                maxAttempts = INITIAL_OPEN_ATTEMPTS,
                                 shouldRecover = { seekRequest.get() == null && activeWorkerId == workerId },
                             )
-                            grabber = recovered.first
-                            recovered.second?.let { activeUrl = it }
+                            grabber = opened
+                            recoveredUrl?.let { activeUrl = it }
                             if (seekRequest.get() != null || stopFlag || activeWorkerId != workerId) continue
-                            if (recovered.first != null) {
-                                Logger.e("AudioEngine", "Stream recovery succeeded at $positionMs ms!")
-                                continue
-                            } else {
-                                drainStretcher(outBuf, localLine)
-                                setStateAsync(State.ENDED)
-                                break
+                            if (opened == null) {
+                                throw java.io.IOException("Audio stream ended before the track finished at $positionMs ms")
                             }
+                            publishOpenFormat(opened)
+                            decodedAudio = true
+                            Logger.e("AudioEngine", "Stream recovery succeeded at $positionMs ms")
+                            continue
                         }
                     } else {
                         break
                     }
                 }
 
+                val fragmentBitrate = awaitingFragmentBitrate?.fragmentBitrateBps ?: 0L
+                if (fragmentBitrate > 0L) {
+                    awaitingFragmentBitrate = null
+                    grabber?.let { publishSourceFormat(workerId, SourceAudioFormat.of(it, fragmentBitrate)) }
+                }
+
                 val samples = frame.samples ?: continue
+                decodedAudio = true
                 pushFrame(samples, frame.audioChannels)
                 drainStretcher(outBuf, localLine)
 
                 if (seekRequest.get() == null) {
                     val rawPos = (grabber?.timestamp ?: 0L) / 1000L
-                    decodedPositionMs = if (durationMs > 0L) rawPos.coerceIn(0L, durationMs) else rawPos.coerceAtLeast(0L)
+                    val framePosition = if (durationMs > 0L) rawPos.coerceIn(0L, durationMs) else rawPos.coerceAtLeast(0L)
+                    // A decoder can land just before the seek target. Only an explicit seek resets the position.
+                    decodedPositionMs = maxOf(decodedPositionMs, framePosition)
                 }
             }
         } catch (t: Throwable) {
             if (!stopFlag && activeWorkerId == workerId) {
-                setStateAsync(State.IDLE)
-                onError?.invoke(t)
+                setStateAsync(State.IDLE, workerId)
+                scope.launch(Dispatchers.Main) {
+                    if (!stopFlag && activeWorkerId == workerId) onError?.invoke(t)
+                }
             }
         } finally {
             grabber?.releaseUnlockedQuietly()
@@ -1239,13 +1387,15 @@ class AudioEngine(private val isolated: Boolean = false) {
         val n = decodeToFloat(buffers, frameChannels)
         if (n <= 0) return
 
+        // Keep the ceiling and downstream effects on the same settings for the whole PCM block.
+        val processors = configuredProcessors()
         limiter.process(decodeBuffer, n)
 
         if (interleaveBuffer.size < n) interleaveBuffer = ShortArray(n)
         for (i in 0 until n) {
             interleaveBuffer[i] = (decodeBuffer[i] * 32767f).toInt().coerceIn(-32768, 32767).toShort()
         }
-        pushThroughDsp(interleaveBuffer, n)
+        pushThroughDsp(interleaveBuffer, n, processors)
     }
 
     /**
@@ -1302,7 +1452,24 @@ class AudioEngine(private val isolated: Boolean = false) {
     private var dspInputBuffer = ByteBuffer.allocateDirect(0).order(ByteOrder.LITTLE_ENDIAN)
     private var processedBuffer = ShortArray(0)
 
-    private fun pushThroughDsp(pcm: ShortArray, length: Int = pcm.size) {
+    private fun configuredProcessors(): List<AudioProcessor> {
+        if (released) throw InterruptedException("Audio engine released")
+        val processors = chain
+        val settings = dspSettings.get()
+        val previous = appliedDspSettings
+        if (settings !== previous) {
+            if (settings.effects !== previous?.effects) applyEffectsNow(settings.effects)
+            if (settings.equalizer !== previous?.equalizer) settings.equalizer?.let(::applyEqualizerNow)
+            if (settings.speed != previous?.speed || settings.pitch != previous?.pitch) {
+                stretcher.setParameters(settings.speed, settings.pitch)
+            }
+            appliedDspSettings = settings
+        }
+        return processors
+    }
+
+    private fun pushThroughDsp(pcm: ShortArray, length: Int, processors: List<AudioProcessor>) {
+        if (released) throw InterruptedException("Audio engine released")
         val requiredBytes = length * 2
         var buf = if (dspInputBuffer.capacity() < requiredBytes) {
             dspInputBuffer = ByteBuffer.allocateDirect(requiredBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -1315,7 +1482,7 @@ class AudioEngine(private val isolated: Boolean = false) {
         buf.position(0)
         buf.limit(requiredBytes)
 
-        for (p in chain) {
+        for (p in processors) {
             p.queueInput(buf)
             buf = p.getOutput()
         }
@@ -1333,10 +1500,84 @@ class AudioEngine(private val isolated: Boolean = false) {
     }
 
     private fun drainStretcher(outBuf: ShortArray, localLine: SourceDataLine?) {
+        if (!stretcherState.isInitialized()) return
         while (stretcher.available() >= outputChannels) {
             val n = stretcher.drain(outBuf, outBuf.size)
             if (n <= 0) break
             writeToLine(outBuf, n, localLine)
+        }
+    }
+
+    /**
+     * Decodes [url] from the start through the very chain [pushFrame] feeds while playing (limiter, every
+     * effect, the equalizer, then the time stretcher for speed and pitch) and hands the result to [sink] as
+     * interleaved 16-bit stereo at [outputRateHz], as fast as the CPU allows. Nothing reaches a speaker.
+     *
+     * Meant for an [isolated] engine of its own, configured with [applyEffects]/[applyEqualizer] first: the
+     * playing one keeps its state. [onProgress] gets 0..1 of the source read. Throws
+     * [kotlinx.coroutines.CancellationException] once [isCancelled] says so.
+     */
+    fun renderOffline(
+        url: String,
+        headers: Map<String, String>,
+        trackId: Long?,
+        sink: (samples: ShortArray, count: Int) -> Unit,
+        onProgress: (Float) -> Unit = {},
+        isCancelled: () -> Boolean = { false },
+    ) {
+        check(isolated) { "render on an isolated engine, never on the one that plays" }
+        synchronized(effectStateLock) {
+            vocalTrackId = trackId
+            if (effectNodes.isInitialized()) {
+                vocalRemover.setTrack(trackId)
+                vocalBoost.setTrack(trackId)
+            }
+            seekVocalProcessors(0L)
+        }
+        val grabber = FFmpegFrameGrabber(url).apply {
+            if (headers.isNotEmpty()) {
+                setOption("headers", headers.entries.joinToString("\r\n") { "${it.key}: ${it.value}" } + "\r\n")
+            }
+            if (url.startsWith("http://") || url.startsWith("https://")) {
+                setOption("reconnect", "1")
+                setOption("reconnect_streamed", "1")
+                setOption("reconnect_on_network_error", "1")
+                setOption("rw_timeout", "15000000")
+            }
+            sampleRate = outputSampleRate
+            audioChannels = outputChannels
+            sampleMode = FrameGrabber.SampleMode.FLOAT
+        }
+        val out = ShortArray(16_384)
+        val emit = {
+            while (stretcher.available() >= outputChannels) {
+                val n = stretcher.drain(out, out.size)
+                if (n <= 0) break
+                sink(out, n)
+            }
+        }
+        try {
+            grabber.startUnlocked()
+            val total = grabber.lengthInTime.coerceAtLeast(0L)
+            var lastReported = -1f
+            while (true) {
+                if (isCancelled()) throw kotlinx.coroutines.CancellationException("export cancelled")
+                val frame = grabber.grabSamples() ?: break
+                val samples = frame.samples ?: continue
+                pushFrame(samples, frame.audioChannels)
+                emit()
+                if (total > 0) {
+                    val fraction = (grabber.timestamp.toFloat() / total).coerceIn(0f, 1f)
+                    if (fraction - lastReported >= 0.005f) {
+                        lastReported = fraction
+                        onProgress(fraction)
+                    }
+                }
+            }
+            if (stretcherState.isInitialized()) emit()
+            onProgress(1f)
+        } finally {
+            grabber.releaseUnlockedQuietly()
         }
     }
 
@@ -1440,9 +1681,9 @@ class AudioEngine(private val isolated: Boolean = false) {
         worker = null
         reapFinishedWorkers()
         silenceAndCloseLater(line)
-        stretcher.flush()
-        limiter.flush()
-        chain.forEach { it.flush() }
+        if (stretcherState.isInitialized()) stretcher.flush()
+        if (limiterState.isInitialized()) limiter.flush()
+        initializedDsp.get()?.forEach { it.flush() }
         setPlaying(false)
     }
 
@@ -1451,9 +1692,11 @@ class AudioEngine(private val isolated: Boolean = false) {
         onStateChanged?.invoke(s)
     }
 
-    private fun setStateAsync(s: State) {
+    private fun setStateAsync(s: State, workerId: Long) {
+        if (stopFlag || activeWorkerId != workerId) return
         state = s
         scope.launch(Dispatchers.Main) {
+            if (stopFlag || activeWorkerId != workerId) return@launch
             onStateChanged?.invoke(s)
             if (s == State.ENDED) {
                 onCompletion?.invoke()

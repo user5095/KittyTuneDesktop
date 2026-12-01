@@ -1,5 +1,6 @@
 package com.alananasss.kittytune.ui.profile
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,6 +34,7 @@ import com.alananasss.kittytune.ui.common.SettingsGroupTitle
 import com.alananasss.kittytune.ui.common.SettingsItem
 import com.alananasss.kittytune.ui.common.SettingsSwitch
 import com.alananasss.kittytune.ui.common.getSettingsShape
+import com.alananasss.kittytune.ui.common.settingHighlight
 import com.alananasss.kittytune.ui.main.SidebarDestinations
 import sh.calvin.reorderable.ReorderableColumn
 import androidx.compose.material3.IconButtonDefaults
@@ -77,6 +79,7 @@ fun LeftPanelSettingsPage() {
                 SettingsItem(
                     shape = shape,
                     title = str(labelKey),
+                    highlightKey = labelKey,
                     hasSwitch = true,
                     switchState = key !in hiddenLibraryButtons,
                     onSwitchChange = { shown ->
@@ -104,12 +107,15 @@ private fun SidebarLayoutEditor(prefs: PlayerPreferences) {
     }
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        SettingsGroupTitle(str("settings_group_sidebar_items"))
+        SettingsGroupTitle(str("settings_group_sidebar_items"), Modifier.settingHighlight("settings_group_sidebar_items"))
         Text(
             str("sidebar_items_hint"),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 8.dp, bottom = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, bottom = 12.dp)
+                .animateContentSize(alignment = Alignment.TopStart),
         )
         ReorderableColumn(
             list = layout,
@@ -122,6 +128,7 @@ private fun SidebarLayoutEditor(prefs: PlayerPreferences) {
                     val destination = SidebarDestinations.ALL[entry.key]
                     val elevation by animateDpAsState(if (isDragging) 6.dp else 0.dp, label = "dragElevation")
                     Surface(
+                        modifier = Modifier.settingHighlight("sidebar_${entry.key}"),
                         shape = if (isDragging) RoundedCornerShape(16.dp) else getSettingsShape(layout.size, index),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         shadowElevation = elevation,
@@ -180,16 +187,23 @@ private fun LibraryTilesEditor(prefs: PlayerPreferences) {
             listOf(Color(0xFF7C4DFF), Color(0xFFB388FF)), scheme.primaryContainer, scheme.onPrimaryContainer),
         LibraryTileLook(PlayerPreferences.LIBRARY_TILE_DOWNLOADS, "lib_downloads", Icons.Rounded.DownloadForOffline,
             listOf(Color(0xFF00C853), Color(0xFF69F0AE)), scheme.secondaryContainer, scheme.onSecondaryContainer),
+        LibraryTileLook(PlayerPreferences.LIBRARY_TILE_TOGETHER, "together_title", Icons.Rounded.Groups,
+            listOf(Color(0xFFFF7A1A), Color(0xFFFFB27A)), scheme.tertiaryContainer, scheme.onTertiaryContainer),
         LibraryTileLook(PlayerPreferences.LIBRARY_TILE_LOCAL, "lib_local_media", Icons.Rounded.FolderOpen,
             listOf(Color(0xFF0091EA), Color(0xFF40C4FF)), scheme.tertiaryContainer, scheme.onTertiaryContainer),
     )
 
     SettingsGroup(
         title = str("pref_library_tiles"),
+        titleHighlightKey = "pref_library_tiles",
         items = tiles.map { look ->
             { shape ->
                 val shown = look.key !in hidden
-                Surface(shape = shape, color = scheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    shape = shape,
+                    color = scheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth().settingHighlight(look.labelKey, shape),
+                ) {
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 64.dp).padding(horizontal = 16.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -320,6 +334,7 @@ fun RightPanelSettingsPage() {
 
     SettingsGroup(
         title = str("panel_tabs_title"),
+        titleHighlightKey = "panel_tabs_title",
         items = allTabs.map { (key, labelKey, icon) ->
             { shape ->
                 val shown = key !in hiddenTabs
@@ -328,6 +343,7 @@ fun RightPanelSettingsPage() {
                 SettingsItem(
                     shape = shape,
                     title = str(labelKey),
+                    highlightKey = "panel_tab_$labelKey",
                     icon = icon,
                     hasSwitch = true,
                     switchState = shown,
@@ -342,6 +358,7 @@ fun RightPanelSettingsPage() {
 
     SettingsGroup(
         title = str("panel_track_stats_title"),
+        titleHighlightKey = "panel_track_stats_title",
         items = listOf(
             Triple(PlayerPreferences.PANEL_STAT_PLAYS, "detail_stats_plays", Icons.Rounded.PlayArrow),
             Triple(PlayerPreferences.PANEL_STAT_LIKES, "detail_stats_likes", Icons.Rounded.Favorite),
@@ -354,6 +371,7 @@ fun RightPanelSettingsPage() {
                 SettingsItem(
                     shape = shape,
                     title = str(labelKey),
+                    highlightKey = "panel_stat_$labelKey",
                     icon = icon,
                     hasSwitch = true,
                     switchState = shown,
@@ -371,6 +389,7 @@ fun RightPanelSettingsPage() {
             SettingsItem(
                 shape = shape,
                 title = str("pref_info_half"),
+                highlightKey = "pref_info_half",
                 subtitle = halves.first { it.first == infoPanelHalf }.second,
                 onClick = { showInfoHalfDialog = true },
             )
@@ -395,8 +414,16 @@ fun MiniPlayerSettingsPage() {
     val snapshot by Prefs.flow.collectAsState()
     var showContentModeDialog by remember { mutableStateOf(false) }
     val contentMode = remember(snapshot) { prefs.getMiniPlayerContentMode() }
-    fun toggle(title: String, subtitle: String, checked: Boolean, set: (Boolean) -> Unit): @Composable (androidx.compose.ui.graphics.Shape) -> Unit = { shape ->
-        SettingsItem(shape = shape, title = title, subtitle = subtitle, hasSwitch = true, switchState = checked, onSwitchChange = set)
+    fun toggle(titleKey: String, checked: Boolean, set: (Boolean) -> Unit): @Composable (androidx.compose.ui.graphics.Shape) -> Unit = { shape ->
+        SettingsItem(
+            shape = shape,
+            title = str(titleKey),
+            subtitle = str("${titleKey}_desc"),
+            highlightKey = titleKey,
+            hasSwitch = true,
+            switchState = checked,
+            onSwitchChange = set,
+        )
     }
 
     if (showContentModeDialog) {
@@ -413,11 +440,11 @@ fun MiniPlayerSettingsPage() {
     SettingsGroup(
         title = str("mini_player_section_look"),
         items = listOf(
-            toggle(str("mini_player_style_elongated"), str("mini_player_style_elongated_desc"), style == MiniPlayerStyle.ELONGATED) {
+            toggle("mini_player_style_elongated", style == MiniPlayerStyle.ELONGATED) {
                 prefs.setMiniPlayerStyle(if (it) MiniPlayerStyle.ELONGATED else MiniPlayerStyle.STANDARD)
             },
-            toggle(str("mini_player_transparent_bg"), str("mini_player_transparent_bg_desc"), remember(snapshot) { prefs.getMiniPlayerTransparentBg() }) { prefs.setMiniPlayerTransparentBg(it) },
-            toggle(str("mini_player_hover_illumination"), str("mini_player_hover_illumination_desc"), remember(snapshot) { prefs.getMiniPlayerHoverIllumination() }) { prefs.setMiniPlayerHoverIllumination(it) },
+            toggle("mini_player_transparent_bg", remember(snapshot) { prefs.getMiniPlayerTransparentBg() }) { prefs.setMiniPlayerTransparentBg(it) },
+            toggle("mini_player_hover_illumination", remember(snapshot) { prefs.getMiniPlayerHoverIllumination() }) { prefs.setMiniPlayerHoverIllumination(it) },
         ),
     )
     SettingsGroup(
@@ -427,21 +454,24 @@ fun MiniPlayerSettingsPage() {
                 SettingsItem(
                     shape = shape,
                     title = str("mini_player_content_mode"),
+                    highlightKey = "mini_player_content_mode",
                     subtitle = miniPlayerContentModeLabel(contentMode),
                     onClick = { showContentModeDialog = true },
                 )
             },
-            toggle(str("mini_player_show_cover"), str("mini_player_show_cover_desc"), remember(snapshot) { prefs.getMiniPlayerShowCover() }) { prefs.setMiniPlayerShowCover(it) },
-            toggle(str("mini_player_show_playback_controls"), str("mini_player_show_playback_controls_desc"), remember(snapshot) { prefs.getMiniPlayerShowPlaybackControls() }) { prefs.setMiniPlayerShowPlaybackControls(it) },
-            toggle(str("mini_player_show_additional_controls"), str("mini_player_show_additional_controls_desc"), remember(snapshot) { prefs.getMiniPlayerShowAdditionalControls() }) { prefs.setMiniPlayerShowAdditionalControls(it) },
-            toggle(str("mini_player_show_progress"), str("mini_player_show_progress_desc"), remember(snapshot) { prefs.getMiniPlayerShowProgress() }) { prefs.setMiniPlayerShowProgress(it) },
+            toggle("mini_player_show_cover", remember(snapshot) { prefs.getMiniPlayerShowCover() }) { prefs.setMiniPlayerShowCover(it) },
+            toggle("mini_player_cover_as_background", remember(snapshot) { prefs.getMiniPlayerCoverAsBackground() }) { prefs.setMiniPlayerCoverAsBackground(it) },
+            toggle("mini_player_progress_fill", remember(snapshot) { prefs.getMiniPlayerProgressFill() }) { prefs.setMiniPlayerProgressFill(it) },
+            toggle("mini_player_show_playback_controls", remember(snapshot) { prefs.getMiniPlayerShowPlaybackControls() }) { prefs.setMiniPlayerShowPlaybackControls(it) },
+            toggle("mini_player_show_additional_controls", remember(snapshot) { prefs.getMiniPlayerShowAdditionalControls() }) { prefs.setMiniPlayerShowAdditionalControls(it) },
+            toggle("mini_player_show_progress", remember(snapshot) { prefs.getMiniPlayerShowProgress() }) { prefs.setMiniPlayerShowProgress(it) },
         ),
     )
     SettingsGroup(
         title = str("mini_player_section_behaviour"),
         items = listOf(
-            toggle(str("mini_player_controls_on_hover"), str("mini_player_controls_on_hover_desc"), remember(snapshot) { prefs.getMiniPlayerControlsOnHover() }) { prefs.setMiniPlayerControlsOnHover(it) },
-            toggle(str("mini_player_hover_effect"), str("mini_player_hover_effect_desc"), remember(snapshot) { prefs.getMiniPlayerHoverEffect() }) { prefs.setMiniPlayerHoverEffect(it) },
+            toggle("mini_player_controls_on_hover", remember(snapshot) { prefs.getMiniPlayerControlsOnHover() }) { prefs.setMiniPlayerControlsOnHover(it) },
+            toggle("mini_player_hover_effect", remember(snapshot) { prefs.getMiniPlayerHoverEffect() }) { prefs.setMiniPlayerHoverEffect(it) },
         ),
     )
 }
@@ -472,6 +502,8 @@ private fun MiniPlayerSettingsItems(prefs: PlayerPreferences) {
     val controlsOnHover = remember(prefsSnapshot) { prefs.getMiniPlayerControlsOnHover() }
     val hoverEffect = remember(prefsSnapshot) { prefs.getMiniPlayerHoverEffect() }
     val hoverIllumination = remember(prefsSnapshot) { prefs.getMiniPlayerHoverIllumination() }
+    val coverAsBackground = remember(prefsSnapshot) { prefs.getMiniPlayerCoverAsBackground() }
+    val progressFill = remember(prefsSnapshot) { prefs.getMiniPlayerProgressFill() }
     val showProgress = remember(prefsSnapshot) { prefs.getMiniPlayerShowProgress() }
     val contentMode = remember(prefsSnapshot) { prefs.getMiniPlayerContentMode() }
     var showContentModeDialog by remember { mutableStateOf(false) }
@@ -510,6 +542,12 @@ private fun MiniPlayerSettingsItems(prefs: PlayerPreferences) {
         )
         SwitchRow(str("mini_player_show_cover"), showCover, str("mini_player_show_cover_desc")) {
             prefs.setMiniPlayerShowCover(!showCover)
+        }
+        SwitchRow(str("mini_player_cover_as_background"), coverAsBackground, str("mini_player_cover_as_background_desc")) {
+            prefs.setMiniPlayerCoverAsBackground(!coverAsBackground)
+        }
+        SwitchRow(str("mini_player_progress_fill"), progressFill, str("mini_player_progress_fill_desc")) {
+            prefs.setMiniPlayerProgressFill(!progressFill)
         }
         SwitchRow(str("mini_player_show_playback_controls"), showPlayback, str("mini_player_show_playback_controls_desc")) {
             prefs.setMiniPlayerShowPlaybackControls(!showPlayback)

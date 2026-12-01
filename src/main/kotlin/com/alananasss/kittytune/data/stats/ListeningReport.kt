@@ -92,6 +92,12 @@ data class ListeningReport(
 
 object ListeningReports {
 
+    /** Seven local dates, including today, with adjacent windows for browsing older listens. */
+    fun recentWeek(nowMs: Long, zone: ZoneId, offset: Int = 0): ReportWindow {
+        val end = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate().plusWeeks(offset.toLong()).plusDays(1)
+        return ReportWindow(end.minusWeeks(1).startMs(zone), end.startMs(zone))
+    }
+
     /** The calendar span [period] covers at [nowMs]; "all time" starts at [firstEventMs]. */
     fun windowFor(period: ReportPeriod, nowMs: Long, zone: ZoneId, firstEventMs: Long? = null, offset: Int = 0): ReportWindow {
         val today = Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
@@ -122,6 +128,9 @@ object ListeningReports {
         return ReportWindow(previousStart.startMs(zone), window.startMs)
     }
 
+    internal fun countedPlays(events: List<ListeningStatsEvent>): List<ListeningStatsEvent> =
+        events.filter { ListenRules.countsAsPlay(it.listenDurationMs, it.trackDurationMs) }
+
     fun build(
         period: ReportPeriod,
         window: ReportWindow,
@@ -132,7 +141,7 @@ object ListeningReports {
         nowMs: Long = System.currentTimeMillis(),
     ): ListeningReport {
         val inWindow = events.filter { it.timestamp >= window.startMs && it.timestamp < window.endMs }
-        val playRows = inWindow.filter { ListenRules.countsAsPlay(it.listenDurationMs, it.trackDurationMs) }
+        val playRows = countedPlays(inWindow)
 
         val hours = LongArray(24)
         val perDay = HashMap<LocalDate, Long>()
@@ -161,11 +170,12 @@ object ListeningReports {
             val names = com.alananasss.kittytune.data.local.DownloadDao.splitArtistNames(row.artistName).ifEmpty { listOf(row.artistName) }
             names.mapIndexed { index, name -> Triple(name, row, index == 0) }
         }
+        val coverIndex = ArtistCoverIndex(tracks.map { it.trackId to it.artworkUrl })
         val artists = credits.groupBy { it.first.lowercase() }.map { (_, entries) ->
             val name = entries.first().first
             val own = entries.filter { it.third }.map { it.second }
             val avatar = own.firstNotNullOfOrNull { row -> row.artistAvatarUrl?.takeIf { isRealAvatar(it) } }
-            val cover = tracks.firstOrNull { track -> entries.any { it.second.trackId == track.trackId } }?.artworkUrl
+            val cover = coverIndex.coverFor(entries.map { it.second.trackId })
             ReportArtist(
                 name = name,
                 imageUrl = avatar ?: cover,

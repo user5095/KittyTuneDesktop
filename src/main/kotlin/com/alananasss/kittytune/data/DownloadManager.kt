@@ -51,10 +51,12 @@ object DownloadManager {
     private val prefs = PlayerPreferences()
     private val tokenManager = TokenManager
 
+    private val initialization = com.alananasss.kittytune.core.ProcessInitializer()
     private val api: SoundCloudApi by lazy { RetrofitClient.create() }
     // Supervised: one failed launch used to cancel the scope's plain Job, and every download after
     // that silently did nothing for the rest of the session (no error, no queue movement).
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val maintenance = com.alananasss.kittytune.core.CoalescingTask(scope)
     private val client: OkHttpClient
         get() = com.alananasss.kittytune.data.network.ProxyManager.getOkHttpClient()
 
@@ -184,11 +186,17 @@ object DownloadManager {
     }
 
     fun init() {
-        downloadedIds = dao.getAllTracks()
-            .map { list -> list.map { it.id }.toSet() }
-            .stateIn(scope = scope, started = SharingStarted.Eagerly, initialValue = emptySet())
+        initialization.initialize {
+            downloadedIds = dao.getDownloadedTrackIds()
+                .map { ids -> ids.toSet() }
+                .distinctUntilChanged()
+                .stateIn(scope = scope, started = SharingStarted.Eagerly, initialValue = emptySet())
+        }
+        refreshStoredLibrary()
+    }
 
-        scope.launch {
+    private fun refreshStoredLibrary() {
+        maintenance.launch {
             try {
                 dao.fixNegativeIdPlaylistsUserCreated()
 
@@ -290,6 +298,7 @@ object DownloadManager {
         withContext(Dispatchers.IO) {
             val allTracks = dao.getAllTracks().first()
             allTracks.forEach { track ->
+                if (track.isUserLocalMedia) return@forEach
                 var updatedTrack = track
                 var changed = false
                 if (includeAudio && track.localAudioPath.isNotEmpty()) {
@@ -605,17 +614,6 @@ object DownloadManager {
                 }
             }
 
-            if (playlistToDelete != null) {
-                val folderName = sanitizeFilename(playlistToDelete.title)
-                val folderNameWithId = sanitizeFilename("${playlistToDelete.title}_${playlistToDelete.id}")
-                try {
-                    listOf(folderName, folderNameWithId).distinct().forEach { fName ->
-                        val playlistDir = File(outputDirFor(null), fName)
-                        if (playlistDir.exists() && playlistDir.isDirectory) playlistDir.deleteRecursively()
-                    }
-                } catch (e: Exception) { e.printStackTrace() }
-            }
-
             val playlistTracks = dao.getTracksForPlaylistSync(playlistId)
             dao.deletePlaylist(playlistId)
             dao.deletePlaylistRefs(playlistId)
@@ -625,6 +623,7 @@ object DownloadManager {
             }
 
             playlistTracks.forEach { track ->
+                if (track.isUserLocalMedia) return@forEach
                 val remainingRefCount = dao.getPlaylistRefCount(track.id)
                 val remainingDownloadedRefCount = dao.getDownloadedPlaylistRefCount(track.id, excludePlaylistId = playlistId)
                 if (remainingRefCount == 0 && track.id != 0L) {
@@ -652,18 +651,6 @@ object DownloadManager {
         scope.launch {
             val playlist = dao.getPlaylist(playlistId)
             if (playlist != null) {
-                val folderName = sanitizeFilename(playlist.title)
-                val folderNameWithId = sanitizeFilename("${playlist.title}_${playlist.id}")
-                try {
-                    listOf(folderName, folderNameWithId).distinct().forEach { fName ->
-                        val playlistDir = File(outputDirFor(null), fName)
-                        if (playlistDir.exists() && playlistDir.isDirectory) {
-                            playlistDir.deleteRecursively()
-                        }
-                    }
-                } catch (e: Exception) {
-                    Logger.e("DownloadManager", "Failed to delete playlist folder: $folderName", e)
-                }
                 dao.setPlaylistDownloaded(playlistId, false)
             }
 
@@ -680,7 +667,7 @@ object DownloadManager {
                     val otherDownloadedRefs = dao.getDownloadedPlaylistRefCount(trackId, excludePlaylistId = playlistId)
                     if (otherDownloadedRefs == 0) {
                         val local = dao.getTrack(trackId)
-                        if (local != null) {
+                        if (local != null && !local.isUserLocalMedia) {
                             deleteFileByPath(local.localAudioPath)
                             val refCount = dao.getPlaylistRefCount(trackId)
                             if (refCount > 0 || isUserOrLiked) {
@@ -715,7 +702,7 @@ object DownloadManager {
                     val downloadedRefs = dao.getDownloadedPlaylistRefCount(track.id, excludePlaylistId = -1L)
                     if (downloadedRefs == 0) {
                         val local = dao.getTrack(track.id)
-                        if (local != null) {
+                        if (local != null && !local.isUserLocalMedia) {
                             deleteFileByPath(local.localAudioPath)
                             val refCount = dao.getPlaylistRefCount(track.id)
                             if (refCount > 0) {
@@ -740,20 +727,23 @@ object DownloadManager {
             val userId = user.numericId
             val isSpotifyArtist = user.urn?.startsWith("spotify") == true || user.permalink?.length == 22
             val isSaved = dao.getArtist(userId) != null
+            val spotifyId = if (isSpotifyArtist) user.permalink ?: user.urn?.removePrefix("spotify:artist:") else null
+            val playerPrefs = spotifyId?.takeIf { it.isNotBlank() }?.let {
+                com.alananasss.kittytune.data.local.PlayerPreferences()
+            }
+            // Publish the catalogue mapping before the saved-artist row becomes observable.
+            if (!isSaved && spotifyId != null) playerPrefs?.saveSpotifyArtistMapping(userId, spotifyId)
             if (isSaved) dao.deleteArtist(userId)
             else dao.insertArtist(LocalArtist(userId, user.username ?: str("menu_go_artist"), user.avatarUrl ?: "", user.trackCount))
 
             if (isSpotifyArtist) {
-                val spotifyId = user.permalink ?: user.urn?.removePrefix("spotify:artist:") ?: ""
-                if (spotifyId.isNotBlank()) {
-                    val playerPrefs = com.alananasss.kittytune.data.local.PlayerPreferences()
+                if (spotifyId != null && playerPrefs != null) {
                     if (isSaved) {
                         playerPrefs.removeSpotifyArtistMapping(userId)
                         if (playerPrefs.isSpotifyArtistLiked(spotifyId)) {
                             playerPrefs.toggleLikeSpotifyArtist(spotifyId)
                         }
                     } else {
-                        playerPrefs.saveSpotifyArtistMapping(userId, spotifyId)
                         if (!playerPrefs.isSpotifyArtistLiked(spotifyId)) {
                             playerPrefs.toggleLikeSpotifyArtist(spotifyId)
                         }
@@ -952,7 +942,7 @@ object DownloadManager {
                 tempAudioFile = File(AppDirs.audioCacheDir, "temp_${track.id}.$ext")
                 tempImageFile = File(AppDirs.audioCacheDir, "temp_art_${track.id}.jpg")
                 taggedAudioFile = File(AppDirs.audioCacheDir, "tagged_${track.id}.$ext")
-                val internalArtFile = File(AppDirs.imageCacheDir, "art_${track.id}.jpg")
+                val internalArtFile = File(AppDirs.downloadArtworkDir, "art_${track.id}.jpg")
 
                 if (!licenseToken.isNullOrBlank()) {
                     // Protected HLS: FFmpeg cannot fetch it — every fragment is CENC-encrypted and has
@@ -1001,7 +991,7 @@ object DownloadManager {
                 // API filled in — picsum/avatars, the same heuristic the playlist cover uses) used to
                 // abort the whole track even though the audio was already on disk. Best-effort
                 // download, and the tag simply ships without an embedded image when it is missing.
-                val artworkUrl = track.fullResArtwork
+                val artworkUrl = track.catalogArtwork
                 val isRealArtwork = artworkUrl.isNotBlank() &&
                     !artworkUrl.contains("picsum") && !artworkUrl.contains("avatars")
                 if (isRealArtwork) {
@@ -1046,11 +1036,13 @@ object DownloadManager {
                     id = track.id,
                     title = track.title ?: str("untitled_track"),
                     artist = track.displayArtist.ifBlank { track.user?.username ?: str("unknown_artist") },
-                    artworkUrl = track.fullResArtwork,
+                    artworkUrl = artworkUrl,
                     duration = track.durationMs ?: 0L,
                     localAudioPath = audioPath,
-                    localArtworkPath = internalArtFile.absolutePath,
-                    downloadedAt = creationTimestamp
+                    localArtworkPath = internalArtFile.takeIf { it.isFile && it.length() > 0L }?.absolutePath.orEmpty(),
+                    downloadedAt = creationTimestamp,
+                    source = track.source,
+                    permalinkUrl = track.permalinkUrl
                 )
                 if (existingTrack == null) dao.insertTrack(localTrack) else dao.updateTrack(localTrack)
 
@@ -1187,8 +1179,10 @@ object DownloadManager {
             if (trackId == 0L) return@launch
             val track = dao.getTrack(trackId)
             if (track != null) {
-                deleteFileByPath(track.localAudioPath)
-                deleteFileByPath(track.localArtworkPath)
+                if (!track.isUserLocalMedia) {
+                    deleteFileByPath(track.localAudioPath)
+                    deleteFileByPath(track.localArtworkPath)
+                }
                 val refCount = dao.getPlaylistRefCount(trackId)
                 if (refCount > 0) {
                     dao.updateTrack(track.copy(localAudioPath = "", localArtworkPath = ""))

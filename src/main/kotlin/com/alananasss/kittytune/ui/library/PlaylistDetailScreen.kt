@@ -1,6 +1,9 @@
 @file:OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 package com.alananasss.kittytune.ui.library
 
+import com.alananasss.kittytune.data.isUserLocalMedia
+import com.alananasss.kittytune.data.playbackSource
+
 import androidx.compose.material3.IconButtonDefaults
 
 import androidx.compose.material3.ButtonDefaults
@@ -19,7 +22,11 @@ import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
+import com.alananasss.kittytune.ui.game.SnakeGameLauncher
+import com.alananasss.kittytune.ui.game.SnakeGameMode
+import com.alananasss.kittytune.ui.game.SnakeGameRequest
 import com.alananasss.kittytune.ui.common.ScrollableLazyColumn as LazyColumn
+import com.alananasss.kittytune.ui.common.TrackArtistClick
 import androidx.compose.ui.platform.LocalFocusManager
 import com.alananasss.kittytune.core.BackHandler
 import com.alananasss.kittytune.ui.common.escapeDismisses
@@ -46,6 +53,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -1121,7 +1129,9 @@ fun PlaylistDetailScreen(
                             durationMs = local.duration,
                             user = User(0, local.artist, null),
                             isLiked = true,
-                            likedAt = local.downloadedAt.takeIf { it > 0 }
+                            likedAt = local.downloadedAt.takeIf { it > 0 },
+                            source = local.playbackSource,
+                            permalinkUrl = local.permalinkUrl,
                         )
                     })
                 }
@@ -1131,7 +1141,7 @@ fun PlaylistDetailScreen(
                     defaultIcon = Icons.Default.SdStorage
                     isLocalPlaylist = false
                     val allTracks = db.getAllTracksList()
-                    val localFileTracks = allTracks.filter { it.id < 0 }
+                    val localFileTracks = allTracks.filter { it.isUserLocalMedia }
                     newTracks.addAll(localFileTracks.map { local ->
                         Track(
                             id = local.id,
@@ -1140,7 +1150,8 @@ fun PlaylistDetailScreen(
                             durationMs = local.duration,
                             user = User(0, local.artist, null),
                             description = str("description_local_file", local.localAudioPath),
-                            likedAt = local.downloadedAt.takeIf { it > 0 }
+                            likedAt = local.downloadedAt.takeIf { it > 0 },
+                            source = "local",
                         )
                     })
                 }
@@ -1229,7 +1240,7 @@ fun PlaylistDetailScreen(
                                 durationMs = local.duration,
                                 user = User(0, local.artist, null),
                                 likedAt = addedAtMap[local.id]?.takeIf { it > 0 },
-                                source = local.source ?: "soundcloud",
+                                source = local.playbackSource,
                                 permalinkUrl = local.permalinkUrl,
                             )
                         })
@@ -1817,6 +1828,17 @@ fun PlaylistDetailScreen(
                                     Icon(Icons.Default.MoreVert, str("btn_options"))
                                 }
                                 DropdownMenu(expanded = showOptionsMenu, onDismissRequest = { showOptionsMenu = false }) {
+                                    val togetherCode by com.alananasss.kittytune.data.together.Together.active.collectAsState()
+                                    togetherCode?.takeIf { tracksToDisplay.isNotEmpty() }?.let { code ->
+                                        DropdownMenuItem(
+                                            text = { Text(str("together_propose_playlist")) },
+                                            leadingIcon = { Icon(Icons.Rounded.Groups, null) },
+                                            onClick = {
+                                                com.alananasss.kittytune.data.together.Together.proposePlaylist(code, tracksToDisplay.toList())
+                                                showOptionsMenu = false
+                                            },
+                                        )
+                                    }
                                     if (!isYoutubeRadio) {
                                         DropdownMenuItem(
                                             text = { Text(str("menu_play_next")) },
@@ -1832,6 +1854,18 @@ fun PlaylistDetailScreen(
                                             text = { Text(str("menu_add_playlist")) },
                                             leadingIcon = { Icon(Icons.Default.Add, null) },
                                             onClick = { playerViewModel.prepareBulkAdd(tracksToDisplay.toList()); showOptionsMenu = false }
+                                        )
+                                    }
+                                    if (tracksToDisplay.isNotEmpty()) {
+                                        DropdownMenuItem(
+                                            text = { Text(str("game_eat_playlist")) },
+                                            leadingIcon = { Icon(Icons.Rounded.SportsEsports, null) },
+                                            onClick = {
+                                                showOptionsMenu = false
+                                                SnakeGameLauncher.launch(
+                                                    SnakeGameRequest(playlistTitle, SnakeGameMode.PLAYLIST, tracksToDisplay.toList(), playbackContext)
+                                                )
+                                            },
                                         )
                                     }
                                     if (isAlbum && tracksToDisplay.isNotEmpty() && !isYoutubeRadio) {
@@ -2014,7 +2048,7 @@ fun PlaylistDetailScreen(
                     ) {
                         for (playlist in chunkedPlaylists[index]) {
                             Box(modifier = Modifier.weight(1f)) {
-                                PlaylistSquareCard(playlist = playlist) {
+                                PlaylistSquareCard(playlist, onOptions = { playerViewModel.showPlaylistOptions(playlist) }) {
                                     val id = if (playlist.id < 0) "local_playlist:${playlist.id}" else playlist.id.toString()
                                     onNavigate("downloaded_section:$id")
                                 }
@@ -2187,7 +2221,7 @@ fun PlaylistDetailScreen(
                                         playerViewModel.showTrackOptions(track, contextId)
                                     },
                                     onAlbumClick = { onNavigate(it) },
-                                    onArtistClick = { playerViewModel.navigateToTrackArtist(it) },
+                                    onArtistClick = playerViewModel::navigateToTrackArtist,
                                     showAlbum = !isAlbum,
                                     showDate = showDateColumn,
                                     dragHandleModifier = dragHandleModifier,
@@ -2211,7 +2245,7 @@ fun PlaylistDetailScreen(
                                         playerViewModel.showTrackOptions(track, contextId)
                                     },
                                     onAlbumClick = { onNavigate(it) },
-                                    onArtistClick = { playerViewModel.navigateToTrackArtist(it) },
+                                    onArtistClick = playerViewModel::navigateToTrackArtist,
                                     showAlbum = !isAlbum,
                                     showDate = showDateColumn,
                                     useReleaseDate = useReleaseDate,
@@ -2266,11 +2300,13 @@ fun PlaylistDetailScreen(
 }
 
 @Composable
-fun PlaylistSquareCard(playlist: Playlist, onClick: () -> Unit) {
+@OptIn(ExperimentalFoundationApi::class)
+fun PlaylistSquareCard(playlist: Playlist, onOptions: () -> Unit, onClick: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
+            .onClick(matcher = PointerMatcher.mouse(PointerButton.Secondary), onClick = onOptions)
             .clickable { onClick() }
     ) {
         AsyncImage(
@@ -2316,7 +2352,7 @@ fun TrackListItem(
     showLikeIndicator: Boolean = true,
     onClick: () -> Unit,
     onOptionClick: () -> Unit,
-    onArtistClick: ((Track) -> Unit)? = null
+    onArtistClick: TrackArtistClick? = null
 ) {
     val isCurrent = currentlyPlayingTrack?.id == track.id
     val titleColor = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
@@ -2371,7 +2407,7 @@ fun TrackListItem(
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = track.title ?: str("untitled_track"),
+                        text = track.displayTitle ?: str("untitled_track"),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         fontWeight = titleWeight,
@@ -2540,7 +2576,7 @@ fun TrackTableItem(
     onClick: () -> Unit,
     onOptionClick: () -> Unit,
     onAlbumClick: (String) -> Unit,
-    onArtistClick: ((Track) -> Unit)? = null,
+    onArtistClick: TrackArtistClick? = null,
     showAlbum: Boolean = true,
     showDate: Boolean = true,
     useReleaseDate: Boolean = false,
@@ -2626,7 +2662,7 @@ fun TrackTableItem(
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = track.title ?: str("untitled_track"),
+                            text = track.displayTitle ?: str("untitled_track"),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             fontWeight = titleWeight,
@@ -2677,12 +2713,12 @@ fun TrackTableItem(
                     val albumId = resolved.info.playlistId
                     if (albumId != null) {
                         AlbumHoverLink(
-                            text = resolved.info.title,
+                            text = track.albumTitleForDisplay(resolved.info.title) ?: resolved.info.title,
                             onClick = { onAlbumClick(albumId.toString()) }
                         )
                     } else {
                         Text(
-                            text = resolved.info.title,
+                            text = track.albumTitleForDisplay(resolved.info.title) ?: resolved.info.title,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -2897,7 +2933,7 @@ fun TrackCompactItem(
     onClick: () -> Unit,
     onOptionClick: () -> Unit,
     onAlbumClick: (String) -> Unit,
-    onArtistClick: ((Track) -> Unit)? = null,
+    onArtistClick: TrackArtistClick? = null,
     showAlbum: Boolean = true,
     showDate: Boolean = true,
     dragHandleModifier: Modifier = Modifier,
@@ -2959,7 +2995,7 @@ fun TrackCompactItem(
             Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                 Row(modifier = Modifier.weight(TrackCompactColumns.title), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = track.title ?: str("untitled_track"),
+                        text = track.displayTitle ?: str("untitled_track"),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         fontWeight = titleWeight,
@@ -3000,12 +3036,12 @@ fun TrackCompactItem(
                             val albumId = resolved.info.playlistId
                             if (albumId != null) {
                                 AlbumHoverLink(
-                                    text = resolved.info.title,
+                                    text = track.albumTitleForDisplay(resolved.info.title) ?: resolved.info.title,
                                     onClick = { onAlbumClick(albumId.toString()) }
                                 )
                             } else {
                                 Text(
-                                    text = resolved.info.title,
+                                    text = track.albumTitleForDisplay(resolved.info.title) ?: resolved.info.title,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,

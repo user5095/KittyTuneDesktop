@@ -61,8 +61,6 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.awt.SwingWindow
-import androidx.compose.ui.window.WindowDecoration
 import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.rememberWindowState
 import com.alananasss.kittytune.core.Prefs
@@ -77,17 +75,19 @@ import com.alananasss.kittytune.ui.common.FloatingMenuWindow
 import com.alananasss.kittytune.ui.player.mini.WindowDragHandler
 import com.alananasss.kittytune.ui.player.mini.dragsWindow
 import com.alananasss.kittytune.core.LinuxWindowHelper
+import com.alananasss.kittytune.ui.common.FloatingComposeWindow
 import com.alananasss.kittytune.ui.theme.KittyTuneTheme
 import com.alananasss.kittytune.ui.theme.withUiScale
 import java.awt.Cursor
 import kotlin.math.roundToInt
 
 /**
- * Where the cat lives: [DESKTOP] is the floating always-on-top window, the counterpart of the
- * Android home-screen widget; [IN_APP] is inside KittyTune's own window, where it is held by the
- * window's edges and can never sit over another app.
+ * Where the cat lives: [BAR] walks along the top of the player bar, a small cat with no card around
+ * it that dances to the music and sleeps when it stops; [DESKTOP] is the floating always-on-top
+ * window, the counterpart of the Android home-screen widget; [IN_APP] is the widget card inside
+ * KittyTune's own window, held by the window's edges.
  */
-enum class PetPlacement { DESKTOP, IN_APP }
+enum class PetPlacement { BAR, DESKTOP, IN_APP }
 
 /** Whether the pet is shown (remembered across launches) and where it lives. */
 object PetWindowState {
@@ -155,12 +155,11 @@ fun PetDesktopWindow(
     // Inside the key: a window built again is set up again before it shows.
     var windowReady by remember { mutableStateOf(false) }
 
-    SwingWindow(
+    FloatingComposeWindow(
         onCloseRequest = { PetWindowState.show(false) },
         state = windowState,
         visible = !isAppFullScreen && windowReady,
         alwaysOnTop = isPinned,
-        decoration = WindowDecoration.Undecorated(),
         transparent = !compat,
         resizable = true,
         title = "KittyTune Kitty pet",

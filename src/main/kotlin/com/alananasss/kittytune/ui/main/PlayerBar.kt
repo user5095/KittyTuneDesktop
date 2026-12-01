@@ -24,12 +24,15 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.material.icons.rounded.ThumbDown
 import androidx.compose.material3.IconButtonShapes
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Tune
 
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import com.alananasss.kittytune.ui.icons.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -44,6 +47,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
@@ -61,6 +66,10 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import java.awt.Cursor
 import com.alananasss.kittytune.ui.common.ArtistLinkText
 import com.alananasss.kittytune.ui.common.Tip
+import com.alananasss.kittytune.ui.pet.PetPlacement
+import com.alananasss.kittytune.ui.pet.PetWindowState
+import com.alananasss.kittytune.ui.pet.placementIcon
+import com.alananasss.kittytune.ui.pet.placementTitle
 import com.alananasss.kittytune.ui.player.CodecBadge
 import com.alananasss.kittytune.ui.player.PlayerViewModel
 import com.alananasss.kittytune.ui.player.RepeatMode
@@ -72,6 +81,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Devices
+import androidx.compose.material.icons.rounded.Podcasts
 import com.alananasss.kittytune.ui.player.slider.mixGlow
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -147,7 +157,10 @@ fun PlayerBar(
                 .padding(horizontal = 24.dp)
                 .height(76.dp)
                 .then(onBarPlaced?.let { report -> Modifier.onGloballyPositioned { report(it) } } ?: Modifier)
+                // The Kitty pet walks along the bar's top edge, wherever the bar is drawn.
+                .onGloballyPositioned { com.alananasss.kittytune.ui.pet.PetBarAnchor.report(it) }
             else -> Modifier.fillMaxWidth().height(88.dp)
+                .onGloballyPositioned { com.alananasss.kittytune.ui.pet.PetBarAnchor.report(it) }
         },
         shape = when (barStyle) {
             com.alananasss.kittytune.data.local.PlayerBarStyle.DEFAULT -> PanelShape
@@ -246,7 +259,7 @@ fun PlayerBar(
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = track.title.orEmpty(),
+                                        text = track.displayTitle.orEmpty(),
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
@@ -289,7 +302,7 @@ fun PlayerBar(
                                     }
                                     ArtistLinkText(
                                         track = track,
-                                        onArtistClick = { vm.navigateToTrackArtist(it) },
+                                        onArtistClick = vm::navigateToTrackArtist,
                                         text = track.displayArtist.ifBlank { track.user?.username.orEmpty() },
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.weight(1f, fill = false)
@@ -304,19 +317,22 @@ fun PlayerBar(
                                         )
                                     }
                                     // ArtifactNet AI-detection badge (issue #41)
-                                    val aiResult by com.alananasss.kittytune.audio.ai.AiDetectionManager.result.collectAsState()
                                     com.alananasss.kittytune.ui.player.ai.AiDetectionBadge(
-                                        result = aiResult.takeUnless { vm.isRemotePlayback },
+                                        result = vm.uiAiDetectionResult,
+                                        showPending = !vm.isRemotePlayback,
                                         textColor = MaterialTheme.colorScheme.onSurface,
                                         onClick = { vm.showAiDetectionSheet = true },
                                         modifier = Modifier.padding(start = 6.dp),
                                     )
                                 }
-                                CodecBadge(
-                                    viewModel = vm,
-                                    textColor = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(top = 2.dp),
-                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CodecBadge(
+                                        viewModel = vm,
+                                        textColor = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(top = 2.dp),
+                                    )
+                                    com.alananasss.kittytune.ui.together.TogetherSyncBadge(Modifier.padding(start = 4.dp, top = 2.dp))
+                                }
                             }
                         }
                         if (PlayerPreferences.PLAYER_BAR_BUTTON_LIKE in visibleButtons) {
@@ -439,6 +455,8 @@ fun PlayerBar(
                         modifier = Modifier
                             .height(42.dp)
                             .weight(playPauseWeight)
+                            // The pet walks up to this button and waits by it when the music stops.
+                            .onGloballyPositioned { com.alananasss.kittytune.ui.pet.PetBarAnchor.reportPlayButton(it) }
                             .clip(RoundedCornerShape(50))
                             .background(if (isPlayPauseHovered) playHoverColor else MaterialTheme.colorScheme.primary)
                             .hoverable(playPauseInteractionSource)
@@ -553,28 +571,12 @@ fun PlayerBar(
                         }
                     }
                 }
-                // The Kitty pet on and off in one click (lit while it is shown), in whichever home
-                // it was given: the floating window or the app's own window.
                 AnimatedVisibility(
                     visible = !isVeryCompact && PlayerPreferences.PLAYER_BAR_BUTTON_PET in visibleButtons,
                     enter = barButtonEnter,
                     exit = barButtonExit,
                 ) {
-                    val petShown = com.alananasss.kittytune.ui.pet.PetWindowState.visible
-                    Tip(str(if (petShown) "pet_desk_hide" else "pet_desk_tray_show")) {
-                        IconButton(
-                            shapes = iconShapes,
-                            onClick = { com.alananasss.kittytune.ui.pet.PetWindowState.toggle() },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Pets,
-                                contentDescription = str("pet_settings_title"),
-                                tint = if (petShown) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
+                    PetBarButton(shapes = iconShapes)
                 }
                 if (PlayerPreferences.PLAYER_BAR_BUTTON_PANEL in visibleButtons) {
                     IconButton(
@@ -612,6 +614,33 @@ fun PlayerBar(
                 }
 
                 AnimatedVisibility(
+                    visible = !isCompact && PlayerPreferences.PLAYER_BAR_BUTTON_TOGETHER in visibleButtons,
+                    enter = barButtonEnter,
+                    exit = barButtonExit,
+                ) {
+                    val activeTogether by com.alananasss.kittytune.data.together.Together.active.collectAsState()
+                    Tip(str("together_live_title")) {
+                        IconButton(
+                            shapes = iconShapes,
+                            onClick = { vm.showLiveListenDialog = !vm.showLiveListenDialog },
+                        ) {
+                            Icon(
+                                androidx.compose.material.icons.Icons.Rounded.Podcasts,
+                                contentDescription = str("together_live_title"),
+                                tint = if (activeTogether != null || vm.showLiveListenDialog) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+                if (!isCompact && PlayerPreferences.PLAYER_BAR_BUTTON_TOGETHER_REACTIONS in visibleButtons) {
+                    com.alananasss.kittytune.ui.together.TogetherReactionButton()
+                }
+                AnimatedVisibility(
                     visible = !isCompact && PlayerPreferences.PLAYER_BAR_BUTTON_DEVICES in visibleButtons,
                     enter = barButtonEnter,
                     exit = barButtonExit,
@@ -644,10 +673,74 @@ fun PlayerBar(
     }
     }
     // Above the play button: the transport is centred in the bar, its two sides having equal weight.
-    if (oneLineLyrics) FloatingLyricChip(vm, Modifier.align(Alignment.TopCenter))
+    // Keep mounted while a track is active so opening/closing the non-fullscreen lyrics sheet fades smoothly.
+    if (track != null) {
+        FloatingLyricChip(
+            vm = vm,
+            visible = oneLineLyrics && !vm.showLyricsSheet,
+            modifier = Modifier.align(Alignment.TopCenter),
+        )
+    }
 }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PetBarButton(shapes: IconButtonShapes) {
+    val petShown = PetWindowState.visible
+    var showPlacementMenu by remember { mutableStateOf(false) }
+
+    Box {
+        Tip(
+            text = str(if (petShown) "pet_desk_hide" else "pet_desk_tray_show"),
+            enabled = !showPlacementMenu,
+        ) {
+            IconButton(
+                shapes = shapes,
+                modifier = Modifier.onClick(matcher = PointerMatcher.mouse(PointerButton.Secondary)) {
+                    showPlacementMenu = true
+                },
+                onClick = PetWindowState::toggle,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Pets,
+                    contentDescription = str("pet_settings_title"),
+                    tint = if (petShown) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = showPlacementMenu,
+            onDismissRequest = { showPlacementMenu = false },
+            shape = RoundedCornerShape(16.dp),
+        ) {
+            val currentPlacement = PetWindowState.placement
+            PetPlacement.entries.forEach { placement ->
+                val isCurrent = placement == currentPlacement
+                DropdownMenuItem(
+                    text = { Text(str(placementTitle(placement))) },
+                    leadingIcon = { Icon(placementIcon(placement), contentDescription = null) },
+                    trailingIcon = if (isCurrent) {
+                        {
+                            Icon(
+                                Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    } else null,
+                    modifier = Modifier.semantics { selected = isCurrent },
+                    onClick = {
+                        showPlacementMenu = false
+                        PetWindowState.moveTo(placement)
+                    },
+                )
+            }
+        }
+    }
+}
 
 /** How long the player bar takes to settle into a new width's layout. */
 private const val BAR_MORPH_MS = 280

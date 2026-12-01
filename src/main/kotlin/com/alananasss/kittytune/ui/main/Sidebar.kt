@@ -763,7 +763,7 @@ fun LibraryPanel(
 }
 
 /**
- * The three fixed library tiles — Liked, Downloads, Local files — as the settings want them
+ * The fixed library tiles as configured in settings
  * (issue #33).
  *
  * Hidden ones are dropped, and one with an imported icon carries its path instead of a vector.
@@ -790,6 +790,8 @@ private fun rememberFixedLibraryTiles(): List<LibEntry> {
         .collectAsState(initial = prefs.getLibraryTileIcon(PlayerPreferences.LIBRARY_TILE_LIKES))
     val downloadsIcon by prefs.libraryTileIconFlow(PlayerPreferences.LIBRARY_TILE_DOWNLOADS)
         .collectAsState(initial = prefs.getLibraryTileIcon(PlayerPreferences.LIBRARY_TILE_DOWNLOADS))
+    val togetherIcon by prefs.libraryTileIconFlow(PlayerPreferences.LIBRARY_TILE_TOGETHER)
+        .collectAsState(initial = prefs.getLibraryTileIcon(PlayerPreferences.LIBRARY_TILE_TOGETHER))
     val localIcon by prefs.libraryTileIconFlow(PlayerPreferences.LIBRARY_TILE_LOCAL)
         .collectAsState(initial = prefs.getLibraryTileIcon(PlayerPreferences.LIBRARY_TILE_LOCAL))
 
@@ -827,23 +829,22 @@ private fun rememberFixedLibraryTiles(): List<LibEntry> {
                 )
             )
         }
-        // Listening together lives in the library as a playlist would, with a room's cover, not as a button of its own.
-        val rooms by com.alananasss.kittytune.data.together.Together.saved.collectAsState()
-        val roomCover = rooms.firstOrNull()?.tracks?.firstOrNull()?.artworkUrl
-        add(
-            LibEntry(
-                key = "pin_together",
-                title = str("together_title"),
-                subtitle = str("together_library_subtitle"),
-                artworkUrl = roomCover,
-                icon = if (roomCover == null) Icons.Rounded.Groups else null,
-                gradient = if (themed || roomCover != null) null else listOf(Color(0xFFFF7A1A), Color(0xFFFFB27A)),
-                flatColor = if (themed && roomCover == null) scheme.tertiaryContainer else null,
-                iconTint = if (themed) scheme.onTertiaryContainer else Color.White,
-                destination = "together",
-                isPinned = true,
+        if (PlayerPreferences.LIBRARY_TILE_TOGETHER !in hidden) {
+            add(
+                LibEntry(
+                    key = "pin_together",
+                    title = str("together_title"),
+                    subtitle = str("together_library_subtitle"),
+                    icon = Icons.Rounded.Groups,
+                    iconPath = togetherIcon,
+                    gradient = if (themed) null else listOf(Color(0xFFFF7A1A), Color(0xFFFFB27A)),
+                    flatColor = if (themed) scheme.tertiaryContainer else null,
+                    iconTint = if (themed) scheme.onTertiaryContainer else Color.White,
+                    destination = "together",
+                    isPinned = true,
+                )
             )
-        )
+        }
         if (PlayerPreferences.LIBRARY_TILE_LOCAL !in hidden) {
             add(
                 LibEntry(
@@ -1008,7 +1009,9 @@ private fun LibraryHeader(
     val hiddenButtons by headerPrefs.hiddenLibraryButtonsFlow()
         .collectAsState(initial = headerPrefs.getHiddenLibraryButtons())
 
-    val headerVerticalPadding = androidx.compose.ui.unit.lerp(10.dp, 8.dp, collapse)
+    val startPadding = if (fullScreen) 12.dp else SidebarMorph.ICON_INSET - 4.dp
+    val endPadding = 8.dp
+    val actionsVisibility = SidebarMorph.outgoingAlpha(collapse)
     AdaptiveLibraryHeader(
         modifier = Modifier
             .fillMaxWidth()
@@ -1016,14 +1019,14 @@ private fun LibraryHeader(
             // navigation icons above and the artwork of every entry below — the line at the middle of
             // [SidebarMorph.RAIL_WIDTH].
             .padding(
-                start = if (fullScreen) 12.dp else SidebarMorph.ICON_INSET - 4.dp,
-                end = 8.dp,
-                top = headerVerticalPadding,
+                start = startPadding,
+                end = endPadding,
+                top = 10.dp,
                 bottom = 4.dp,
-            )
-            // Keep a stable minimum height; exceptionally narrow headers can use two rows.
-            .heightIn(min = LIBRARY_HEADER_HEIGHT),
-        title = {
+            ),
+        expandedWidth = if (fullScreen) null else libraryViewModel.sidebarWidth.dp - startPadding - endPadding,
+        actionsVisibility = actionsVisibility,
+        title = { measuring ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val currentFolder = libraryViewModel.currentFolder
                 if (currentFolder != null) {
@@ -1097,7 +1100,7 @@ private fun LibraryHeader(
                             )
                             // Leaves the way the navigation labels above it do, so the whole panel closes with
                             // one gesture instead of the top half receding and the library card cutting.
-                            Box(Modifier.pushedBack(collapse).padding(start = 10.dp)) {
+                            Box(Modifier.pushedBack(if (measuring) 0f else collapse).padding(start = 10.dp)) {
                                 Text(
                                     text = str("nav_library"),
                                     style = MaterialTheme.typography.titleMedium,
@@ -1117,7 +1120,7 @@ private fun LibraryHeader(
             // Only while they can be seen: past FADE_DONE_AT they have faded out, so leaving or arriving there is
             // invisible. They keep their full size throughout and give up room instead of being squeezed into it,
             // which is what made them shrink and pop while the panel was still narrow.
-            if (collapse < SidebarMorph.FADE_DONE_AT) {
+            if (actionsVisibility > 0f) {
                 Row(Modifier.receded(collapse), verticalAlignment = Alignment.CenterVertically) {
                     libraryViewModel.currentFolder?.let { folder ->
                         FolderPlaySplitButton(folder, libraryViewModel, playerViewModel, showMenu = !measuring)
@@ -1263,8 +1266,10 @@ private fun LibrarySearchRow(libraryViewModel: LibraryViewModel) {
         focusManager.clearFocus()
     }
     val scheme = MaterialTheme.colorScheme
-    val container by androidx.compose.animation.animateColorAsState(
-        if (isFocused) scheme.surfaceContainerHighest else scheme.surfaceContainerHigh,
+    val container = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isFocused,
+        selectedColor = scheme.surfaceContainerHighest,
+        unselectedColor = scheme.surfaceContainerHigh,
         label = "librarySearchContainer",
     )
 
@@ -1869,9 +1874,6 @@ private fun EntryArtwork(
  * do not exist at all before then — an invisible button that can still be clicked is worse than no
  * animation.
  */
-/** Minimum header height, including when only compact icon actions are visible. */
-private val LIBRARY_HEADER_HEIGHT = 40.dp
-
 @Composable
 private fun RailActions(collapse: Float, onCreate: () -> Unit, onHistory: () -> Unit) {
     val appearance = SidebarMorph.arrivalOf(collapse)
@@ -1965,15 +1967,18 @@ private fun SidebarNavItem(
 ) {
     // Material's navigation indicator: the current destination sits on a secondary-container pill,
     // eased in and out, instead of being told apart only by bold text.
-    val indicator by androidx.compose.animation.animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.secondaryContainer
-        else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0f),
+    val scheme = MaterialTheme.colorScheme
+    val indicator = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = selected,
+        selectedColor = scheme.secondaryContainer,
+        unselectedColor = scheme.secondaryContainer.copy(alpha = 0f),
         animationSpec = androidx.compose.animation.core.tween(180),
         label = "navIndicator",
     )
-    val color by androidx.compose.animation.animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.onSecondaryContainer
-        else MaterialTheme.colorScheme.onSurfaceVariant,
+    val color = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = selected,
+        selectedColor = scheme.onSecondaryContainer,
+        unselectedColor = scheme.onSurfaceVariant,
         animationSpec = androidx.compose.animation.core.tween(180),
         label = "navContent",
     )

@@ -16,10 +16,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import com.alananasss.kittytune.core.AppDirs
+import com.alananasss.kittytune.data.isUserLocalMedia
+import com.alananasss.kittytune.data.WaveformRepository
 import com.alananasss.kittytune.core.EscapableAlertDialog
 import com.alananasss.kittytune.core.str
+import com.alananasss.kittytune.ui.common.settingHighlight
 import com.alananasss.kittytune.data.BackupManager
 import com.alananasss.kittytune.data.DownloadManager
 import com.alananasss.kittytune.data.cache.AudioCache
@@ -62,6 +67,7 @@ fun StorageCachePage() {
     val scope = rememberCoroutineScope()
     var cacheEnabled by remember { mutableStateOf(AudioCache.isEnabled) }
     var cacheLimitMb by remember { mutableIntStateOf(AudioCache.maxMegabytes) }
+    var analysisCacheBytes by remember { mutableLongStateOf(0L) }
     var audioCacheBytes by remember { mutableLongStateOf(0L) }
     var imageCacheBytes by remember { mutableLongStateOf(0L) }
     var showLimitDialog by remember { mutableStateOf(false) }
@@ -70,7 +76,8 @@ fun StorageCachePage() {
         scope.launch {
             withContext(Dispatchers.IO) {
                 audioCacheBytes = AudioCache.sizeBytes()
-                imageCacheBytes = AppDirs.sizeOf(AppDirs.imageCacheDir)
+                analysisCacheBytes = WaveformRepository.cacheSizeBytes()
+                imageCacheBytes = SingletonImageLoader.get(PlatformContext.INSTANCE).diskCache?.size ?: 0L
             }
         }
     }
@@ -97,6 +104,7 @@ fun StorageCachePage() {
                 SettingsItem(
                     shape = shape,
                     title = str("storage_cache_audio"),
+                    highlightKey = "storage_cache_audio",
                     subtitle = str("storage_cache_audio_sub"),
                     icon = Icons.Rounded.OfflineBolt,
                     hasSwitch = true,
@@ -111,25 +119,28 @@ fun StorageCachePage() {
                 SettingsItem(
                     shape = shape,
                     title = str("storage_cache_limit"),
+                    highlightKey = "storage_cache_limit",
                     subtitle = str("storage_cache_used", formatBytes(audioCacheBytes), formatBytes(cacheLimitMb.toLong() * 1024 * 1024)),
                     icon = Icons.Rounded.DataUsage,
                     onClick = { showLimitDialog = true },
                 )
             }
             add { shape ->
-                CleanableRow(shape, str("storage_cache_audio_size"), formatBytes(audioCacheBytes), Icons.Rounded.GraphicEq) {
+                CleanableRow(shape, "storage_cache_audio_size", formatBytes(audioCacheBytes + analysisCacheBytes), Icons.Rounded.GraphicEq) {
                     scope.launch {
-                        withContext(Dispatchers.IO) { AudioCache.clear() }
+                        withContext(Dispatchers.IO) {
+                            AudioCache.clear()
+                            WaveformRepository.clearCache()
+                        }
                         refreshSizes()
                     }
                 }
             }
             add { shape ->
-                CleanableRow(shape, str("storage_cache_images"), formatBytes(imageCacheBytes), Icons.Rounded.Image) {
+                CleanableRow(shape, "storage_cache_images", formatBytes(imageCacheBytes), Icons.Rounded.Image) {
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            AppDirs.imageCacheDir.listFiles()?.forEach { it.deleteRecursively() }
-                            AppDirs.imageCacheDir.mkdirs()
+                            SingletonImageLoader.get(PlatformContext.INSTANCE).diskCache?.clear()
                         }
                         refreshSizes()
                     }
@@ -148,7 +159,7 @@ fun StorageDownloadsPage() {
     val scope = rememberCoroutineScope()
     var downloadsBytes by remember { mutableLongStateOf(0L) }
     val downloads by AppDatabase.downloadDao.getAllTracks().collectAsState(initial = emptyList())
-    val downloaded = downloads.filter { it.localAudioPath.isNotEmpty() }
+    val downloaded = downloads.filter { it.localAudioPath.isNotEmpty() && !it.isUserLocalMedia }
     var downloadLocation by remember { mutableStateOf(prefs.getDownloadLocation() ?: AppDirs.defaultDownloadDir.absolutePath) }
 
     var showDownloadsDialog by remember { mutableStateOf(false) }
@@ -157,11 +168,11 @@ fun StorageDownloadsPage() {
     fun refreshSizes() {
         scope.launch {
             withContext(Dispatchers.IO) {
-                downloadsBytes = AppDirs.sizeOf(File(downloadLocation))
+                downloadsBytes = downloaded.map { it.localAudioPath }.distinct().sumOf { File(it).length() }
             }
         }
     }
-    LaunchedEffect(downloadLocation, downloads.size) { refreshSizes() }
+    LaunchedEffect(downloaded) { refreshSizes() }
 
     if (showDownloadsDialog) DownloadsDialog(downloaded) { showDownloadsDialog = false }
     if (confirmDeleteAll) {
@@ -174,8 +185,7 @@ fun StorageDownloadsPage() {
                     confirmDeleteAll = false
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            AppDatabase.downloadDao.deleteAll()
-                            File(downloadLocation).listFiles()?.forEach { it.deleteRecursively() }
+                            DownloadManager.removeAllContent(includeAudio = true, includeImages = true)
                         }
                         refreshSizes()
                     }
@@ -192,6 +202,7 @@ fun StorageDownloadsPage() {
                 SettingsItem(
                     shape = shape,
                     title = str("storage_downloaded_music"),
+                    highlightKey = "storage_downloaded_music",
                     subtitle = str("storage_downloaded_summary", downloaded.size, formatBytes(downloadsBytes)),
                     icon = Icons.Rounded.DownloadDone,
                     onClick = { showDownloadsDialog = true },
@@ -201,6 +212,7 @@ fun StorageDownloadsPage() {
                 SettingsItem(
                     shape = shape,
                     title = str("pref_storage_location"),
+                    highlightKey = "pref_storage_location",
                     subtitle = downloadLocation,
                     icon = Icons.Rounded.FolderOpen,
                     onClick = {
@@ -215,6 +227,7 @@ fun StorageDownloadsPage() {
                 SettingsItem(
                     shape = shape,
                     title = str("pref_storage_downloads_clear"),
+                    highlightKey = "pref_storage_downloads_clear",
                     icon = Icons.Rounded.DeleteSweep,
                     titleColor = MaterialTheme.colorScheme.error,
                     onClick = if (downloaded.isNotEmpty()) ({ confirmDeleteAll = true }) else null,
@@ -239,6 +252,7 @@ fun StorageBackupPage() {
                 SettingsItem(
                     shape = shape,
                     title = str("storage_backup_create"),
+                    highlightKey = "storage_backup_create",
                     subtitle = str("storage_backup_create_sub"),
                     icon = Icons.Rounded.Backup,
                     onClick = {
@@ -254,6 +268,7 @@ fun StorageBackupPage() {
                 SettingsItem(
                     shape = shape,
                     title = str("storage_backup_restore"),
+                    highlightKey = "storage_backup_restore",
                     subtitle = str("storage_backup_restore_sub"),
                     icon = Icons.Rounded.Restore,
                     onClick = {
@@ -273,15 +288,15 @@ fun StorageBackupPage() {
 }
 
 @Composable
-private fun CleanableRow(shape: androidx.compose.ui.graphics.Shape, title: String, size: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClear: () -> Unit) {
-    Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+private fun CleanableRow(shape: androidx.compose.ui.graphics.Shape, titleKey: String, size: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClear: () -> Unit) {
+    Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth().settingHighlight(titleKey, shape)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 76.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             Surface(shape = androidx.compose.foundation.shape.CircleShape, color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.size(42.dp)) {
                 Box(contentAlignment = Alignment.Center) { Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSecondaryContainer) }
             }
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                Text(str(titleKey), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
                 Text(size, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             OutlinedButton(shapes = ButtonDefaults.shapes(), onClick = onClear) { Text(str("storage_clear")) }
@@ -315,7 +330,10 @@ private fun DownloadsDialog(tracks: List<LocalTrack>, onDismiss: () -> Unit) {
                             val size = if (file.exists()) formatBytes(file.length()) else "—"
                             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 AsyncImage(
-                                    model = track.artworkUrl.ifBlank { track.localArtworkPath },
+                                    model = remember(track.localArtworkPath, track.artworkUrl) {
+                                        track.localArtworkPath.takeIf { it.isNotBlank() && File(it).isFile }
+                                            ?: track.artworkUrl
+                                    },
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp)),

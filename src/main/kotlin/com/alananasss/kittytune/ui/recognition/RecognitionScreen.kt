@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -68,15 +69,19 @@ fun RecognitionScreen(
     val isSearching = state is RecognitionState.Recording || state is RecognitionState.Processing
     val isErrorOrSuccess = state is RecognitionState.Error || state is RecognitionState.Success
     // Matches Android: idle = secondaryContainer, searching = primaryContainer, result = surface
-    val bgColor = when {
-        isErrorOrSuccess -> MaterialTheme.colorScheme.surface
-        isSearching -> MaterialTheme.colorScheme.primaryContainer
-        else -> MaterialTheme.colorScheme.secondaryContainer
-    }
-    val animatedBgColor by animateColorAsState(
-        targetValue = bgColor,
+    val searchingBg = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isSearching && !isErrorOrSuccess,
+        selectedColor = MaterialTheme.colorScheme.primaryContainer,
+        unselectedColor = MaterialTheme.colorScheme.secondaryContainer,
         animationSpec = tween(1000),
-        label = "bg_color"
+        label = "bg_search_color",
+    )
+    val animatedBgColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isErrorOrSuccess,
+        selectedColor = MaterialTheme.colorScheme.surface,
+        unselectedColor = searchingBg,
+        animationSpec = tween(1000),
+        label = "bg_color",
     )
 
     Box(
@@ -155,29 +160,25 @@ fun RecognitionScreen(
             }
         }
 
-        FilledTonalIconButton(
-            onClick = {
-                if (isSearching) {
-                    viewModel.cancelRecognition()
-                } else {
-                    onBackClick()
-                }
-            },
-            shapes = IconButtonDefaults.shapes(),
-            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-            ),
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(8.dp)
-                .zIndex(2f)
-        ) {
-            Icon(
-                Icons.AutoMirrored.Rounded.ArrowBack,
-                contentDescription = str("btn_back")
-            )
+        if (isSearching || !com.alananasss.kittytune.ui.common.LocalMainNavigationVisible.current) {
+            FilledTonalIconButton(
+                onClick = { if (isSearching) viewModel.cancelRecognition() else onBackClick() },
+                shapes = IconButtonDefaults.shapes(),
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                ),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .statusBarsPadding()
+                    .padding(8.dp)
+                    .zIndex(2f)
+            ) {
+                Icon(
+                    if (isSearching) Icons.Rounded.Close else Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = str(if (isSearching) "btn_cancel" else "btn_back"),
+                )
+            }
         }
 
         FilledTonalIconButton(
@@ -231,13 +232,12 @@ private fun RecognitionHomeView(
     else
         MaterialTheme.colorScheme.onSecondary         // icon on secondary circle
 
-    val labelColor by animateColorAsState(
-        targetValue = if (isSearching)
-            MaterialTheme.colorScheme.onPrimaryContainer
-        else
-            MaterialTheme.colorScheme.onSecondaryContainer,
+    val labelColor = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = isSearching,
+        selectedColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        unselectedColor = MaterialTheme.colorScheme.onSecondaryContainer,
         animationSpec = tween(300),
-        label = "label_color"
+        label = "label_color",
     )
 
     Column(

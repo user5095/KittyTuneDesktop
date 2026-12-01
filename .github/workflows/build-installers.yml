@@ -198,10 +198,11 @@ jobs:
           cat << 'DESKTOP' > arch_build/pkg/usr/share/applications/kitty-tune.desktop
           [Desktop Entry]
           Name=KittyTune
-          Exec=/opt/kitty-tune/bin/KittyTune
+          Exec=/opt/kitty-tune/bin/KittyTune %U
           Icon=kittytune
           Type=Application
           Categories=AudioVideo;Audio;
+          MimeType=x-scheme-handler/kittytune;
           DESKTOP
           
           cp arch_build/pkg/opt/kitty-tune/lib/KittyTune.png arch_build/pkg/usr/share/icons/hicolor/256x256/apps/kittytune.png
@@ -228,7 +229,7 @@ jobs:
           sed -i "s/REPLACE_BUILDDATE/$PKG_DATE/" arch_build/pkg/.PKGINFO
           
           cd arch_build/pkg
-          tar -cf - .PKGINFO * | zstd -19 -T0 -q - -o ../../kitty-tune-${VERSION}-1-x86_64.pkg.tar.zst
+          tar --owner=0 --group=0 --numeric-owner -cf - .PKGINFO * | zstd -19 -T0 -q - -o ../../kitty-tune-${VERSION}-1-x86_64.pkg.tar.zst
           cd ../..
 
       # Test the final Arch archive, which also supplies the AppImage payload.
@@ -358,10 +359,11 @@ jobs:
           cat << 'DESKTOP' > arch_build_arm/pkg/usr/share/applications/kitty-tune.desktop
           [Desktop Entry]
           Name=KittyTune
-          Exec=/opt/kitty-tune/bin/KittyTune
+          Exec=/opt/kitty-tune/bin/KittyTune %U
           Icon=kittytune
           Type=Application
           Categories=AudioVideo;Audio;
+          MimeType=x-scheme-handler/kittytune;
           DESKTOP
           
           cp arch_build_arm/pkg/opt/kitty-tune/lib/KittyTune.png arch_build_arm/pkg/usr/share/icons/hicolor/256x256/apps/kittytune.png
@@ -388,7 +390,7 @@ jobs:
           sed -i "s/REPLACE_BUILDDATE/$PKG_DATE/" arch_build_arm/pkg/.PKGINFO
           
           cd arch_build_arm/pkg
-          tar -cf - .PKGINFO * | zstd -19 -T0 -q - -o ../../kitty-tune-${VERSION}-1-aarch64.pkg.tar.zst
+          tar --owner=0 --group=0 --numeric-owner -cf - .PKGINFO * | zstd -19 -T0 -q - -o ../../kitty-tune-${VERSION}-1-aarch64.pkg.tar.zst
           cd ../..
 
       # Test the final Arch archive, which also supplies the AppImage payload.
@@ -512,6 +514,9 @@ jobs:
           name: ${{ github.ref_type == 'tag' && github.ref_name || 'KittyTune Desktop v1.0.20' }}
           draft: false
           prerelease: false
+          # The 1.x line keeps GitHub's "latest" flag: 1.8 and older only read /releases/latest, and must reach
+          # the 1.9 bridge (which knows how to move to the native 2.x) instead of a 2.x package directly.
+          make_latest: "true"
           body_path: CHANGELOG_RELEASE.md
           files: ./release-files/*
         env:
@@ -582,3 +587,12 @@ jobs:
           except Exception as e:
               print("Failed to send Discord notification:", e)
           EOF
+
+  update-nix:
+    name: Update Nix package
+    needs: release
+    permissions:
+      contents: write
+    uses: ./.github/workflows/nix-release-update.yml
+    with:
+      tag: ${{ github.ref_name }}

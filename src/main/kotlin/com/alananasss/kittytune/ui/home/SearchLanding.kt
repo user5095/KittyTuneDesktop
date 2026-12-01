@@ -9,19 +9,24 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import com.alananasss.kittytune.ui.common.InlineSectionHeader
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.History
@@ -29,6 +34,7 @@ import androidx.compose.material.icons.rounded.NewReleases
 import androidx.compose.material.icons.rounded.TrendingUp
 import com.alananasss.kittytune.ui.icons.Icon
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -52,14 +58,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.alananasss.kittytune.core.str
-import com.alananasss.kittytune.data.BlockManager
-import com.alananasss.kittytune.ui.common.rememberFilteredTracks
+import com.alananasss.kittytune.ui.common.TrackArtistClick
 import com.alananasss.kittytune.domain.Track
 import com.alananasss.kittytune.ui.common.ScrollableLazyColumn as LazyColumn
 import com.alananasss.kittytune.ui.common.ScrollableLazyRow
 import com.alananasss.kittytune.ui.common.pressScale
 import com.alananasss.kittytune.ui.common.rememberDefaultAvatarPainter
 import com.alananasss.kittytune.ui.player.PlaybackContext
+import com.alananasss.kittytune.ui.profile.ArtistRelease
+import com.alananasss.kittytune.ui.profile.ArtistReleaseStrip
+import com.alananasss.kittytune.ui.profile.openArtistRelease
+import com.alananasss.kittytune.ui.profile.rememberVisibleArtistReleases
 import com.alananasss.kittytune.ui.player.PlayerViewModel
 import androidx.compose.material3.ButtonDefaults
 
@@ -122,7 +131,7 @@ fun SearchLanding(
                 ) {
                     LandingDoorCard(
                         title = str("explorer_charts"),
-                        icon = Icons.Rounded.TrendingUp,
+                        icon = Icons.AutoMirrored.Rounded.TrendingUp,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f),
                         onClick = onOpenCharts,
@@ -178,80 +187,57 @@ fun SearchLanding(
  * page, where it was a thing to scroll past on the way to typing (issue #66).
  */
 @Composable
-internal fun HomeChartSection(vm: HomeViewModel, playerViewModel: PlayerViewModel, onOpenCharts: () -> Unit) {
-    // Content filtering (issue #41): chart entries whose track (or artist) is blocked are hidden,
-    // and play positions map over the same visible list so the index still hits the right song.
-    val blockedTrackIds by BlockManager.blockedTrackIdsFlow.collectAsState()
-    val blockedArtistIds by BlockManager.blockedArtistIdsFlow.collectAsState()
-    val entries = remember(vm.chartPreview.toList(), blockedTrackIds, blockedArtistIds) {
-        vm.chartPreview.filter { !BlockManager.isBlocked(it.track) }
-    }
+internal fun HomeChartSection(viewModel: ChartsViewModel, playerViewModel: PlayerViewModel, onOpenCharts: () -> Unit) {
+    val chart = rememberVisibleChartEntries(viewModel)
+    val entries = remember(chart) { chart.take(CHART_PREVIEW_LENGTH) }
+    val tracks = remember(entries) { entries.map(ChartEntry::track) }
     ChartPreviewSection(
-        kind = vm.chartPreviewKind,
+        kind = viewModel.chartKind,
         entries = entries,
-        isLoading = vm.isChartPreviewLoading,
+        isLoading = viewModel.isChartLoading,
         currentTrack = playerViewModel.uiCurrentTrack,
-        onKindChange = { vm.loadChartPreview(it) },
+        isPlaying = playerViewModel.isPlaying,
+        onKindChange = { viewModel.loadChart(it, viewModel.chartGenre) },
         onPlayFrom = { index ->
             playerViewModel.playPlaylist(
-                tracks = entries.map { it.track },
+                tracks = tracks,
                 startIndex = index,
                 context = PlaybackContext(
                     displayText = str(
-                        vm.chartPreviewKind.labelKey()
+                        viewModel.chartKind.labelKey()
                     ),
                     navigationId = "charts",
                 ),
             )
         },
-        onArtistClick = { playerViewModel.navigateToTrackArtist(it) },
+        onArtistClick = playerViewModel::navigateToTrackArtist,
+        onOptionClick = { track -> playerViewModel.showTrackOptions(track) },
         onSeeAll = onOpenCharts,
-        )
+    )
 }
 
-/**
- * New songs from the artists already in the liked list, newest first, in one row; nothing when there are none.
- *
- * It used to split them by release Friday under three sub-titles, each with a row and a line of explanation, which on
- * a page of rows was a lot of small print. One row, each song with its date, is what it is for.
- */
 @Composable
-internal fun FromYourArtistsSection(vm: HomeViewModel, playerViewModel: PlayerViewModel) {
-    if (vm.likedArtistUpdates.isEmpty()) return
-    val unfilteredTracks = remember(vm.likedArtistUpdates.toList()) {
-        ReleaseWeeks.group(vm.likedArtistUpdates.toList()).flatMap { it.tracks }.take(FROM_YOUR_ARTISTS_COUNT)
-    }
-    val tracks = rememberFilteredTracks(unfilteredTracks)
+internal fun FromYourArtistsSection(
+    releases: List<ArtistRelease>,
+    playerViewModel: PlayerViewModel,
+) {
+    val visible = rememberVisibleArtistReleases(releases)
+    if (visible.isEmpty()) return
+
+    val title = str("home_from_your_artists")
     Column {
-        LandingHeader(str("home_from_your_artists"), action = null)
-        ScrollableLazyRow(
-            contentPadding = PaddingValues(horizontal = CONTENT_PADDING),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            fadeColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ) {
-            items(tracks.size) { index ->
-                val track = tracks[index]
-                LandingTrackCard(
-                    track = track,
-                    isCurrent = playerViewModel.uiCurrentTrack?.id == track.id,
-                    releaseDate = ReleaseWeeks.releaseDateOf(track),
-                    onClick = {
-                        playerViewModel.playPlaylist(
-                            tracks = tracks,
-                            startIndex = index,
-                            context = PlaybackContext(
-                                displayText = str("home_from_your_artists"),
-                                navigationId = "home",
-                            ),
-                        )
-                    },
+        LandingHeader(title, action = null)
+        ArtistReleaseStrip(
+            releases = visible,
+            onOpen = { release ->
+                playerViewModel.openArtistRelease(
+                    release,
+                    PlaybackContext(displayText = title, navigationId = "home"),
                 )
-            }
-        }
+            },
+        )
     }
 }
-
-private const val FROM_YOUR_ARTISTS_COUNT = 16
 
 /**
  * The one way this screen introduces a section: a title, and optionally a link into more.
@@ -261,28 +247,27 @@ private const val FROM_YOUR_ARTISTS_COUNT = 16
  */
 @Composable
 private fun LandingHeader(title: String, action: Pair<String, () -> Unit>?) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = CONTENT_PADDING, end = CONTENT_PADDING - 8.dp, top = 4.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.weight(1f),
-        )
-        if (action != null) {
-            TextButton(shapes = ButtonDefaults.shapes(), onClick = action.second) {
-                Text(
-                    text = action.first,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+    InlineSectionHeader(
+        title = title,
+        titleStyle = MaterialTheme.typography.titleMedium,
+        modifier = Modifier.padding(start = CONTENT_PADDING, end = CONTENT_PADDING, top = 4.dp, bottom = 8.dp),
+        inlineTrailingAction = if (action != null) {
+            {
+                TextButton(
+                    shapes = ButtonDefaults.shapes(),
+                    onClick = action.second,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 32.dp),
+                ) {
+                    Text(
+                        text = action.first,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
-        }
-    }
+        } else null,
+    )
 }
 
 /**
@@ -356,8 +341,10 @@ private fun RecentVisitRow(
     val interactionSource = remember { MutableInteractionSource() }
     val crossSource = remember { MutableInteractionSource() }
     val hovered by interactionSource.collectIsHoveredAsState()
-    val background by animateColorAsState(
-        if (hovered) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent,
+    val background = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = hovered,
+        selectedColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        unselectedColor = Color.Transparent,
         label = "recentVisitBackground",
     )
     val crossAlpha by animateFloatAsState(if (hovered) 1f else 0f, label = "recentVisitCross")
@@ -460,12 +447,10 @@ private fun RecentSearchRow(
     val crossSource = remember { MutableInteractionSource() }
     val hovered by interactionSource.collectIsHoveredAsState()
 
-    val background by animateColorAsState(
-        targetValue = if (hovered) {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        } else {
-            Color.Transparent
-        },
+    val background = com.alananasss.kittytune.ui.theme.animatePaletteColor(
+        selected = hovered,
+        selectedColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        unselectedColor = Color.Transparent,
         label = "recentSearchBackground",
     )
     val crossAlpha by animateFloatAsState(if (hovered) 1f else 0f, label = "recentSearchCross")
@@ -531,135 +516,107 @@ internal fun ChartPreviewSection(
     currentTrack: Track?,
     onKindChange: (ChartKind) -> Unit,
     onPlayFrom: (Int) -> Unit,
-    onArtistClick: (Track) -> Unit,
+    onArtistClick: TrackArtistClick,
     onSeeAll: () -> Unit,
+    isPlaying: Boolean = false,
+    onOptionClick: ((Track) -> Unit)? = null,
 ) {
-    // One card on the page's own inset, like My Wave and the statistics around it, with the title as the way in,
-    // an arrow after its words where the eye is, instead of a "see all" at the far right of the row.
-    Surface(
-        shape = RoundedCornerShape(28.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = CONTENT_PADDING),
-    ) {
-    Column(Modifier.padding(top = 8.dp, bottom = 10.dp)) {
-        com.alananasss.kittytune.ui.profile.ArtistSectionTitle(str("chart_section_title"), onOpen = onSeeAll)
-
-        SongChart(
-            kind = kind,
-            genre = ChartsViewModel.chartGenres.first(),
-            genres = ChartsViewModel.chartGenres,
-            onKindChange = onKindChange,
-            onGenreChange = {},
-            // The landing previews one genre; choosing between them belongs to the chart itself.
-            showGenreRow = false,
-            compactKinds = true,
-            isSwitching = isLoading && entries.isNotEmpty(),
-            modifier = Modifier.padding(horizontal = CONTENT_PADDING - 6.dp),
-        )
-
-        Spacer(Modifier.height(6.dp))
-
-        if (entries.isEmpty() && isLoading) {
-            repeat(3) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = CONTENT_PADDING, vertical = 3.dp)
-                        .height(52.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                )
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth().padding(horizontal = CONTENT_PADDING)) {
+        val widePreview = maxWidth >= 940.dp
+        val showRowMetadata = if (widePreview) maxWidth * 0.60f >= 560.dp else maxWidth >= 680.dp
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SongChart(
+                kind = kind,
+                genre = ChartsViewModel.chartGenres.first(),
+                genres = ChartsViewModel.chartGenres,
+                onKindChange = onKindChange,
+                onGenreChange = {},
+                showGenreRow = false,
+                leadingContent = {
+                    InlineSectionHeader(
+                        title = str("chart_section_title"),
+                        titleStyle = MaterialTheme.typography.headlineSmall,
+                        actionTooltip = str("btn_see_all"),
+                        arrowSize = 26.dp,
+                        onAction = onSeeAll,
+                    )
+                },
+            )
+            when {
+                isLoading -> if (widePreview) {
+                    com.alananasss.kittytune.ui.common.MorphingGrid(
+                        columns = 2,
+                        spacing = 12.dp,
+                        weights = listOf(0.40f, 0.60f),
+                    ) {
+                        ChartLoadingRows()
+                        ChartLoadingRows()
+                    }
+                } else {
+                    ChartLoadingRows()
+                }
+                entries.isEmpty() -> EmptyChart(onRetry = { onKindChange(kind) })
+                widePreview && entries.size >= 2 -> {
+                    val leader = entries.first()
+                    val tail = entries.drop(1)
+                    com.alananasss.kittytune.ui.common.MorphingGrid(
+                        columns = 2,
+                        spacing = 12.dp,
+                        weights = listOf(0.40f, 0.60f),
+                    ) {
+                        ChartLeaderCard(
+                            track = leader.track,
+                            currentlyPlayingTrack = currentTrack,
+                            onClick = { onPlayFrom(0) },
+                            isPlaying = isPlaying,
+                            onOptionClick = onOptionClick?.let { cb -> { cb(leader.track) } },
+                            onArtistClick = onArtistClick,
+                            modifier = Modifier.fillMaxHeight(),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            tail.forEachIndexed { idx, entry ->
+                                val playIdx = idx + 1
+                                ChartTrackRow(
+                                    track = entry.track,
+                                    rank = entry.rank,
+                                    currentlyPlayingTrack = currentTrack,
+                                    onClick = { onPlayFrom(playIdx) },
+                                    index = idx,
+                                    totalCount = tail.size,
+                                    isPlaying = isPlaying,
+                                    showExtraMetadata = showRowMetadata,
+                                    onOptionClick = onOptionClick?.let { cb -> { cb(entry.track) } },
+                                    onArtistClick = onArtistClick,
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    entries.forEachIndexed { index, entry ->
+                        ChartTrackRow(
+                            track = entry.track,
+                            rank = entry.rank,
+                            currentlyPlayingTrack = currentTrack,
+                            onClick = { onPlayFrom(index) },
+                            index = index,
+                            totalCount = entries.size,
+                            isPlaying = isPlaying,
+                            showExtraMetadata = showRowMetadata,
+                            onOptionClick = onOptionClick?.let { cb -> { cb(entry.track) } },
+                            onArtistClick = onArtistClick,
+                        )
+                    }
+                }
             }
         }
-
-        if (entries.isNotEmpty()) {
-            entries.forEachIndexed { index, entry ->
-                ChartTrackRow(
-                    track = entry.track,
-                    rank = entry.rank,
-                    currentlyPlayingTrack = currentTrack,
-                    onClick = { onPlayFrom(index) },
-                    onArtistClick = onArtistClick,
-                )
-            }
-        }
-    }
     }
 }
 
 /** A square cover and two lines, for the horizontal shelves. */
-@Composable
-private fun LandingTrackCard(
-    track: Track,
-    isCurrent: Boolean,
-    onClick: () -> Unit,
-    releaseDate: java.time.LocalDate? = null,
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    val hovered by interactionSource.collectIsHoveredAsState()
-
-    Column(
-        modifier = Modifier
-            .width(150.dp)
-            .hoverable(interactionSource)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-                onClick = onClick,
-            )
-            .pressScale(interactionSource),
-    ) {
-        AsyncImage(
-            model = track.thumbnailUrl,
-            contentDescription = null,
-            error = rememberDefaultAvatarPainter(),
-            fallback = rememberDefaultAvatarPainter(),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(150.dp)
-                .clip(RoundedCornerShape(10.dp)),
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = track.title ?: str("untitled_track"),
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = track.displayArtist,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (releaseDate != null) {
-            Text(
-                text = ReleaseWeeks.shortDate(releaseDate, com.alananasss.kittytune.core.Strings.resolvedLanguage),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
-                maxLines = 1,
-            )
-        }
-    }
-}
-
-/** "This Friday's releases · since 3 Oct", "Last Friday", "Earlier". */
-@Composable
-private fun releaseWeekTitle(group: ReleaseWeeks.Group): String {
-    val language = com.alananasss.kittytune.core.Strings.resolvedLanguage
-    return when (group.week) {
-        ReleaseWeeks.Week.THIS_FRIDAY ->
-            str("home_releases_this_friday", ReleaseWeeks.shortDate(group.since!!, language))
-        ReleaseWeeks.Week.LAST_FRIDAY ->
-            str("home_releases_last_friday", ReleaseWeeks.shortDate(group.since!!, language))
-        ReleaseWeeks.Week.EARLIER -> str("home_releases_earlier")
-    }
-}
-
 /** A compact shortcut, for the two screens that are more than a search away. */
 @Composable
 private fun LandingDoorCard(
@@ -704,6 +661,7 @@ private const val COLLAPSED_RECENT_SEARCHES = 3
 
 /** One shared left/right inset, so every section starts on the same line. */
 private val CONTENT_PADDING = 20.dp
+private const val CHART_PREVIEW_LENGTH = 5
 
 /** Gap between sections, and the height a recent-search row is pinned to. */
 private val SECTION_GAP = 14.dp

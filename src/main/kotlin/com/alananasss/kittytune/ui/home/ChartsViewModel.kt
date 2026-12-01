@@ -16,6 +16,7 @@
     import kotlinx.coroutines.async
     import kotlinx.coroutines.awaitAll
     import kotlinx.coroutines.coroutineScope
+    import kotlinx.coroutines.ensureActive
     import kotlinx.coroutines.launch
     
     data class ArtistRanking(
@@ -124,7 +125,7 @@
     data class ChartEntry(val rank: Int, val track: Track, val score: Double)
 
     class ChartsViewModel(application: Application) : AndroidViewModel(application) {
-        private val api = RetrofitClient.create()
+        private val api by lazy { RetrofitClient.create() }
         private val gson = Gson()
 
         var selectedCountryIndex by mutableStateOf(0)
@@ -135,16 +136,23 @@
 
         // ── The song chart ──
         var chartKind by mutableStateOf(ChartKind.COUNTRY)
+            private set
         var chartGenre by mutableStateOf(chartGenres.first())
+            private set
         var chartCountry by mutableStateOf(ChartCountry.forDevice(com.alananasss.kittytune.core.Strings.resolvedLanguage))
-        val chartEntries = mutableStateListOf<ChartEntry>()
-        var isChartLoading by mutableStateOf(false)
-
-        init {
-            loadChart(ChartKind.COUNTRY, chartGenres.first())
-        }
+            private set
+        var chartEntries by mutableStateOf(emptyList<ChartEntry>())
+            private set
+        var isChartLoading by mutableStateOf(true)
+            private set
 
         private var chartJob: kotlinx.coroutines.Job? = null
+
+        internal fun ensureChartLoaded() {
+            if (chartJob?.isActive != true && chartEntries.isEmpty()) {
+                loadChart(chartKind, chartGenre)
+            }
+        }
 
         /**
          * Loads the ranked song list.
@@ -154,18 +162,16 @@
          * already decided.
          */
         fun loadChart(kind: ChartKind, genre: ChartGenre) {
+            chartJob?.cancel()
             chartKind = kind
             chartGenre = genre
-
-            // A switch made mid-flight is cancelled, not raced: when only kind and genre were compared, a slow answer for
-            // the country picked before this one could land after the new one and put the old country's songs back.
-            chartJob?.cancel()
+            isChartLoading = true
             val country = chartCountry
+            val countryCode = country.code
             chartJob = viewModelScope.launch {
-                isChartLoading = true
-                val entries = fetchChart(api, kind, genre, CHART_LENGTH, currentCountryCode(), country)
-                chartEntries.clear()
-                chartEntries.addAll(entries)
+                val entries = fetchChart(api, kind, genre, CHART_LENGTH, countryCode, country)
+                ensureActive()
+                chartEntries = entries
                 isChartLoading = false
             }
         }
@@ -173,12 +179,6 @@
         fun selectChartCountry(country: ChartCountry) {
             chartCountry = country
             loadChart(chartKind, chartGenre)
-        }
-
-        /** The picked country as SoundCloud's own chart playlists spell it; SoundCloud only keeps curated charts for US and UK. */
-        fun currentCountryCode(): String = when (chartCountry) {
-            ChartCountry.UK -> "UK"
-            else -> "US"
         }
 
         fun loadCountryCharts(index: Int) {

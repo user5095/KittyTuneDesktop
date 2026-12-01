@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
@@ -29,6 +30,7 @@ import java.util.concurrent.TimeUnit
  */
 object Prefs {
 
+    private val legacyDiscordLoginKeys = setOf("discord_token", "discord_avatar_url")
     private val file = File(AppDirs.dataDir, "prefs.json")
     private val backupFile = File(AppDirs.dataDir, "prefs.json.bak")
     // Compact on purpose: the file is rewritten after every change, and pretty-printing it only made each write bigger.
@@ -97,6 +99,12 @@ object Prefs {
     }
 
     init {
+        val stored = state.value
+        val migrated = stored - legacyDiscordLoginKeys
+        if (migrated.size != stored.size) {
+            state.value = migrated
+            scheduleSave()
+        }
         Runtime.getRuntime().addShutdownHook(Thread {
             flush()
         })
@@ -111,7 +119,13 @@ object Prefs {
     }
 
     private fun put(key: String, value: JsonElement?) {
-        state.value = if (value == null) state.value - key else state.value + (key to value)
+        state.update { if (value == null) it - key else it + (key to value) }
+        scheduleSave()
+    }
+
+    /** Replaces a group in one update so observers see the whole selection at once. */
+    internal fun replaceEntries(keys: Collection<String>, replacements: Map<String, JsonElement>) {
+        state.update { it - keys + replacements }
         scheduleSave()
     }
 
@@ -154,7 +168,7 @@ object Prefs {
     fun snapshot(): Map<String, JsonElement> = state.value
 
     fun restore(entries: Map<String, JsonElement>) {
-        state.value = entries
+        state.value = entries - legacyDiscordLoginKeys
         scheduleSave()
     }
 

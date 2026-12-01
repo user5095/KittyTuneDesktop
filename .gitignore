@@ -17,11 +17,17 @@ kotlin-js-store/
 # they are swallowed by the *.png rule above and the icon picker crashes on a build
 # made from a fresh clone (issue #33).
 !src/main/resources/icons/variants/*.png
+!src/main/resources/together/reactions/*.png
 *.wav
 *.py
+!nix/tests/test_audio_env.py
+!nix/tests/test_manual_update.py
 !scripts/check-linux-dbus.py
+!scripts/fonts/*.py
+scripts/fonts/__pycache__/
 *.ps1
-!scripts/build-smtc-bridge.ps1
+!src/main/resources/updater/*.ps1
+!src/test/resources/smtc-probe.ps1
 !scripts/build-native-windows.ps1
 !scripts/build-windows.ps1
 !scripts/optimize-windows-startup.ps1
@@ -29,6 +35,7 @@ kotlin-js-store/
 !scripts/setup-cdm-sidecar.ps1
 /release/
 *.txt
+!src/main/resources/fonts/OFL-KittyTuneFlex.txt
 context_dump.txt
 *.msi
 *.dll

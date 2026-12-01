@@ -71,6 +71,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.alananasss.kittytune.core.AppInstance
+import com.alananasss.kittytune.ui.home.ChartsViewModel
 import com.alananasss.kittytune.ui.home.HomeViewModel
 import com.alananasss.kittytune.ui.library.LibraryViewModel
 import com.alananasss.kittytune.ui.player.PlayerViewModel
@@ -138,6 +139,7 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
     com.alananasss.kittytune.utils.StartupTimeline.markOnce("main screen: composition start")
     com.alananasss.kittytune.ui.debug.TraceRecompositions("MainScreen")
     val homeViewModel: HomeViewModel = viewModel { HomeViewModel(AppInstance.application) }
+    val chartsViewModel: ChartsViewModel = viewModel { ChartsViewModel(AppInstance.application) }
     val libraryViewModel: LibraryViewModel = viewModel { LibraryViewModel(AppInstance.application) }
     com.alananasss.kittytune.utils.StartupTimeline.markOnce("main screen: view models created")
     LaunchedEffect(playerViewModel) { playerViewModel.resetAccountProfile() }
@@ -164,6 +166,100 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
         }
     }
 
+    androidx.compose.runtime.LaunchedEffect(
+        backStackEntry,
+        homeViewModel.isSearching,
+        homeViewModel.searchQuery,
+        playerViewModel.showLyricsSheet,
+        playerViewModel.currentTrack,
+    ) {
+        val kind: com.alananasss.kittytune.data.discord.DiscordBrowsingKind
+        val detail: String?
+        if (playerViewModel.showLyricsSheet) {
+            kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.LYRICS
+            detail = playerViewModel.currentTrack?.title
+        } else if (homeViewModel.isSearching) {
+            kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.SEARCHING
+            detail = homeViewModel.searchQuery.trim().takeIf { it.isNotEmpty() }
+        } else {
+            val route = backStackEntry?.destination?.route.orEmpty()
+            when {
+                route.startsWith("charts") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.CHARTS
+                    detail = null
+                }
+                route.startsWith("feed") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.FEED
+                    detail = null
+                }
+                route.startsWith("genres") || route.startsWith("genre_detail") || route.startsWith("genre_playlists") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.GENRES
+                    detail = null
+                }
+                route.startsWith("new_releases") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.NEW_RELEASES
+                    detail = null
+                }
+                route.startsWith("upload") || route.startsWith("edit_track") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.UPLOAD
+                    detail = null
+                }
+                route.startsWith("recognition") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.RECOGNITION
+                    detail = null
+                }
+                route.startsWith("listening_stats") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.STATS
+                    detail = null
+                }
+                route.startsWith("music_passport") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.PASSPORT
+                    detail = null
+                }
+                route.startsWith("recaps") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.RECAPS
+                    detail = null
+                }
+                route.startsWith("equalizer") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.EQUALIZER
+                    detail = null
+                }
+                route.startsWith("together") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.TOGETHER
+                    detail = null
+                }
+                route.startsWith("profile") || route.startsWith("followers") || route.startsWith("followings") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.PROFILE
+                    detail = null
+                }
+                route.startsWith("playlist_detail") || route.startsWith("playlist_fans") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.PLAYLIST
+                    detail = null
+                }
+                route.startsWith("history") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.HISTORY
+                    detail = null
+                }
+                route.startsWith("settings") || route.startsWith("sync_settings") || route.startsWith("proxy_settings") ||
+                    route.startsWith("provider_order") || route.startsWith("qobuz_settings") ||
+                    route.startsWith("tidal_settings") || route.startsWith("deezer_settings") ||
+                    route.startsWith("color_palette") || route.startsWith("player_design") || route.startsWith("credits") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.SETTINGS
+                    detail = null
+                }
+                route.startsWith("music_import") -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.IMPORT
+                    detail = null
+                }
+                else -> {
+                    kind = com.alananasss.kittytune.data.discord.DiscordBrowsingKind.HOME
+                    detail = null
+                }
+            }
+        }
+        playerViewModel.updateDiscordBrowsingContext(kind, detail)
+    }
+
     // Same navigation protocol as the Android MainScreen: PlayerViewModel exposes
     // destination ids ("likes", "profile:<id>", numeric playlist ids, ...) that we
     // translate into NavHost routes.
@@ -178,8 +274,17 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                     )
                 )
             }
+            // the "what's new" carousel's Discord slide: settings, opened on the Discord page
+            if (destinationId == "discord_settings") {
+                com.alananasss.kittytune.ui.profile.SettingsNavigation.go(
+                    com.alananasss.kittytune.ui.profile.SettingsPlace(
+                        com.alananasss.kittytune.ui.profile.SettingsCategory.MISC,
+                        listOf(com.alananasss.kittytune.ui.profile.SettingsSubPage.MISC_DISCORD),
+                    )
+                )
+            }
             val targetRoute = when {
-                destinationId == "pet_settings" || destinationId == "settings" -> "settings"
+                destinationId == "pet_settings" || destinationId == "discord_settings" || destinationId == "settings" -> "settings"
                 destinationId == "history" -> "history"
                 destinationId == "home" || destinationId == "search" -> "home"
                 destinationId == "charts" -> "charts"
@@ -223,6 +328,12 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
     androidx.compose.runtime.LaunchedEffect(Unit) {
         homeViewModel.navigateTo.collect { route ->
             playerViewModel.navigateToPlaylistId = desktopHomeDestination(route)
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        com.alananasss.kittytune.core.TogetherUriRequests.requests.collect { code ->
+            playerViewModel.pendingTogetherInviteCode = code
         }
     }
 
@@ -385,6 +496,11 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
 
     // The mouse's side buttons, on the root so they work wherever the pointer happens to be.
     val historyNavigator = rememberHistoryNavigator(navController, playerViewModel)
+    com.alananasss.kittytune.core.BackHandler(
+        enabled = com.alananasss.kittytune.ui.profile.isSettingsRoute(backStackEntry?.destination?.route) &&
+            historyNavigator.canGoBack,
+        onBack = historyNavigator::back,
+    )
 
     val playerBarStyle by playerPrefs.playerBarStyleFlow().collectAsState(initial = playerPrefs.getPlayerBarStyle())
     val isBarFloating = playerBarStyle == com.alananasss.kittytune.data.local.PlayerBarStyle.FLOATING
@@ -481,27 +597,32 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
             // Full-screen library replaces the sidebar + content panels but always
             // stops before the Now Playing panel (rendered after this block).
             if (libraryViewModel.isLibraryFullScreen) {
-                LibraryPanel(
-                    libraryViewModel = libraryViewModel,
-                    playerViewModel = playerViewModel,
-                    fullScreen = true,
-                    onImport = {
-                        libraryViewModel.isLibraryFullScreen = false
-                        playerViewModel.showLyricsSheet = false
-                        navController.navigate("music_import")
-                    },
-                    onHistory = {
-                        libraryViewModel.isLibraryFullScreen = false
-                        playerViewModel.showLyricsSheet = false
-                        navController.navigate("history")
-                    },
-                    onUpload = {
-                        libraryViewModel.isLibraryFullScreen = false
-                        playerViewModel.showLyricsSheet = false
-                        navController.navigate("upload")
-                    },
-                    modifier = Modifier.weight(1f).fillMaxSize()
-                )
+                Box(Modifier.weight(1f).fillMaxSize()) {
+                    LibraryPanel(
+                        libraryViewModel = libraryViewModel,
+                        playerViewModel = playerViewModel,
+                        fullScreen = true,
+                        onImport = {
+                            libraryViewModel.isLibraryFullScreen = false
+                            playerViewModel.showLyricsSheet = false
+                            navController.navigate("music_import")
+                        },
+                        onHistory = {
+                            libraryViewModel.isLibraryFullScreen = false
+                            playerViewModel.showLyricsSheet = false
+                            navController.navigate("history")
+                        },
+                        onUpload = {
+                            libraryViewModel.isLibraryFullScreen = false
+                            playerViewModel.showLyricsSheet = false
+                            navController.navigate("upload")
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (!playerViewModel.isLyricsFullScreen) {
+                        com.alananasss.kittytune.ui.together.WindowedTogetherReactionOverlay(Modifier.matchParentSize())
+                    }
+                }
             } else {
 
             var draggingSidebar by remember { mutableStateOf(false) }
@@ -534,15 +655,19 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
             val targetSidebarWidth =
                 if (libraryViewModel.isSidebarCollapsed && !isHoverExpanded) com.alananasss.kittytune.ui.library.SIDEBAR_COLLAPSED_WIDTH
                 else libraryViewModel.sidebarWidth
+            // Keep the displayed width in sync with the drag so the spring can start there on release.
             val animatedSidebarWidth by androidx.compose.animation.core.animateDpAsState(
                 targetValue = targetSidebarWidth.dp,
-                animationSpec = androidx.compose.animation.core.spring(
-                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
-                    dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy
-                ),
+                animationSpec = if (draggingSidebar) {
+                    androidx.compose.animation.core.snap()
+                } else {
+                    androidx.compose.animation.core.spring(
+                        stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow,
+                        dampingRatio = androidx.compose.animation.core.Spring.DampingRatioNoBouncy,
+                    )
+                },
                 label = "sidebarWidth"
             )
-            val sidebarWidth = if (draggingSidebar) targetSidebarWidth.dp else animatedSidebarWidth
 
             // The hover detection wraps both the sidebar and the resize handle with full height so that the cursor
             // can move anywhere on the left panel or cross the handle gap without triggering an unexpected exit.
@@ -612,7 +737,7 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                     },
                     modifier = Modifier
                         .fillMaxHeight()
-                        .width(sidebarWidth)
+                        .width(animatedSidebarWidth)
                 )
                 com.alananasss.kittytune.utils.StartupTimeline.markOnce("main screen: sidebar composed")
             }
@@ -725,6 +850,9 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                         onClose = { playerViewModel.showLyricsSheet = false }
                     )
                 } else branchStateHolder.SaveableStateProvider("main_content") {
+                    androidx.compose.runtime.CompositionLocalProvider(
+                        com.alananasss.kittytune.ui.common.LocalMainNavigationVisible provides true,
+                    ) {
                     Column(Modifier.fillMaxSize()) {
                         MainTopBar(
                             navController = navController,
@@ -751,6 +879,7 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                         composable("home") {
                             HomeContent(
                                 homeViewModel = homeViewModel,
+                                chartsViewModel = chartsViewModel,
                                 playerViewModel = playerViewModel,
                                 navController = navController,
                             )
@@ -850,13 +979,6 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                                 onBackClick = { navController.popBackStack() }
                             )
                         }
-                        composable("discord_login") {
-                            com.alananasss.kittytune.ui.profile.DiscordLoginScreen(
-                                onBackClick = { navController.popBackStack() },
-                                onLoginSuccess = { navController.popBackStack() },
-                                playerViewModel = playerViewModel
-                            )
-                        }
                         // The listening statistics screen existed but nothing navigated to it, so
                         // the events being recorded had nowhere to be seen (issue #33).
                         composable("listening_stats") {
@@ -874,7 +996,6 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                                 },
                                 onOpenRecap = { id -> navController.navigate("recap/$id") },
                                 onOpenRecaps = { navController.navigate("recaps") },
-                                onOpenPassport = { navController.navigate("music_passport") },
                             )
                         }
                         composable("music_passport") {
@@ -922,25 +1043,33 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                                 onBackClick = { navController.popBackStack() }
                             )
                         }
-                        composable("provider_order") {
-                            com.alananasss.kittytune.ui.profile.integrations.ProviderOrderScreen(
-                                onBackClick = { navController.popBackStack() }
-                            )
+                        composable("provider_order") { entry ->
+                            com.alananasss.kittytune.ui.profile.SettingsSearchDestination(entry) {
+                                com.alananasss.kittytune.ui.profile.integrations.ProviderOrderScreen(
+                                    onBackClick = { navController.popBackStack() }
+                                )
+                            }
                         }
-                        composable("qobuz_settings") {
-                            com.alananasss.kittytune.ui.profile.integrations.QobuzSettingsScreen(
-                                onBackClick = { navController.popBackStack() }
-                            )
+                        composable("qobuz_settings") { entry ->
+                            com.alananasss.kittytune.ui.profile.SettingsSearchDestination(entry) {
+                                com.alananasss.kittytune.ui.profile.integrations.QobuzSettingsScreen(
+                                    onBackClick = { navController.popBackStack() }
+                                )
+                            }
                         }
-                        composable("tidal_settings") {
-                            com.alananasss.kittytune.ui.profile.integrations.TidalSettingsScreen(
-                                onBackClick = { navController.popBackStack() }
-                            )
+                        composable("tidal_settings") { entry ->
+                            com.alananasss.kittytune.ui.profile.SettingsSearchDestination(entry) {
+                                com.alananasss.kittytune.ui.profile.integrations.TidalSettingsScreen(
+                                    onBackClick = { navController.popBackStack() }
+                                )
+                            }
                         }
-                        composable("deezer_settings") {
-                            com.alananasss.kittytune.ui.profile.integrations.DeezerSettingsScreen(
-                                onBackClick = { navController.popBackStack() }
-                            )
+                        composable("deezer_settings") { entry ->
+                            com.alananasss.kittytune.ui.profile.SettingsSearchDestination(entry) {
+                                com.alananasss.kittytune.ui.profile.integrations.DeezerSettingsScreen(
+                                    onBackClick = { navController.popBackStack() }
+                                )
+                            }
                         }
                         composable("ytmusic_account") {
                             com.alananasss.kittytune.ui.profile.integrations.YoutubeMusicScreen(
@@ -1105,17 +1234,7 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                         }
                         composable("charts") {
                             com.alananasss.kittytune.ui.home.ChartsScreen(
-                                onBackClick = { navController.popBackStack() },
-                                onPlaylistClick = { playlistId ->
-                                    navController.navigate("playlist_detail/$playlistId")
-                                },
-                                onNavigate = { route ->
-                                    when {
-                                        route.startsWith("profile:") -> navController.navigate("profile/${route.removePrefix("profile:")}")
-                                        route.startsWith("station_artist:") -> navController.navigate("playlist_detail/$route")
-                                        else -> navController.navigate(route)
-                                    }
-                                },
+                                viewModel = chartsViewModel,
                                 playerViewModel = playerViewModel
                             )
                         }
@@ -1173,8 +1292,8 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                         }
                         composable("together_home") {
                             com.alananasss.kittytune.ui.together.TogetherHomeScreen(
-                                onBack = { navController.popBackStack() },
-                                onOpen = { code -> navController.navigate("together/$code") }
+                                onOpen = { code -> navController.navigate("together/$code") },
+                                playerViewModel = playerViewModel,
                             )
                         }
                         composable("together/{code}") { backStackEntry ->
@@ -1303,6 +1422,11 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
                 }
                 }
             }
+                // Draw within the content surface so the right panel remains clear during its resize.
+                if (!playerViewModel.isLyricsFullScreen) {
+                    com.alananasss.kittytune.ui.together.WindowedTogetherReactionOverlay(Modifier.fillMaxSize())
+                }
+            }
             } // end if (!isLibraryFullScreen)
 
             // Slides out instead of appearing (issue #33).
@@ -1426,9 +1550,31 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
         onOpenSettings = { playerViewModel.navigateToPlaylistId = "pet_settings" },
         onPlayPause = { playerViewModel.togglePlayPause() },
     )
+    // Or on the player bar: a small cat on the bar's top edge, dancing, wandering or asleep.
+    com.alananasss.kittytune.ui.pet.PetThemeSync()
+    val petPlayer = remember(playerViewModel) {
+        com.alananasss.kittytune.ui.pet.PetPlayerLink(
+            track = { playerViewModel.uiCurrentTrack },
+            positionMs = { playerViewModel.uiCurrentPosition },
+            durationMs = { playerViewModel.uiDuration },
+            liked = { playerViewModel.uiIsLiked },
+            repeatOn = { playerViewModel.uiRepeatMode != com.alananasss.kittytune.ui.player.RepeatMode.NONE },
+            play = { playerViewModel.play() },
+            next = { playerViewModel.playNext() },
+            previous = { playerViewModel.previousTrack() },
+            repeatOne = { playerViewModel.repeatCurrentTrack() },
+        )
+    }
+    com.alananasss.kittytune.ui.pet.PetBarOverlay(
+        onOpenSettings = { playerViewModel.navigateToPlaylistId = "pet_settings" },
+        onPlayPause = { playerViewModel.togglePlayPause() },
+        player = petPlayer,
+    )
 
     TrackOptionsOverlays(playerViewModel)
     com.alananasss.kittytune.ui.library.LikeAllPromptHost()
+    com.alananasss.kittytune.ui.game.SnakeGameHost(playerViewModel)
+    com.alananasss.kittytune.ui.game.ArcadeHost(playerViewModel)
 
     CoverViewerOverlay()
     com.alananasss.kittytune.ui.profile.passport.PassportViewerOverlay()
@@ -1501,6 +1647,39 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
 
     AiDetectionOverlays(playerViewModel, navController)
 
+    if (playerViewModel.showLiveListenDialog) {
+        com.alananasss.kittytune.ui.together.LiveListenDialog(
+            playerViewModel = playerViewModel,
+            onOpenRoom = { code ->
+                playerViewModel.showLiveListenDialog = false
+                playerViewModel.navigateToPlaylistId = "together:$code"
+            },
+            onDismissRequest = { playerViewModel.showLiveListenDialog = false },
+        )
+    }
+
+    playerViewModel.pendingTogetherInviteCode?.let { inviteCode ->
+        com.alananasss.kittytune.ui.together.TogetherInviteDialog(
+            code = inviteCode,
+            onJoinAndListen = { code, nickname ->
+                com.alananasss.kittytune.data.together.Together.joinAndListen(code, nickname)?.let { joined ->
+                    playerViewModel.pendingTogetherInviteCode = null
+                    playerViewModel.isPlayerExpanded = false
+                    playerViewModel.showLyricsSheet = false
+                    playerViewModel.navigateToPlaylistId = "together:${joined.code}"
+                }
+            },
+            onOpenRoomOnly = { code ->
+                playerViewModel.pendingTogetherInviteCode = null
+                playerViewModel.isPlayerExpanded = false
+                playerViewModel.showLyricsSheet = false
+                com.alananasss.kittytune.data.together.Together.join(code)
+                playerViewModel.navigateToPlaylistId = "together:$code"
+            },
+            onDismissRequest = { playerViewModel.pendingTogetherInviteCode = null },
+        )
+    }
+
     if (playerViewModel.showQueueHistoryDialog) {
         com.alananasss.kittytune.ui.player.QueueHistoryDialog(
             viewModel = playerViewModel,
@@ -1521,6 +1700,9 @@ private fun MainAccountScreen(playerViewModel: PlayerViewModel) {
     val downloadProgress by com.alananasss.kittytune.data.UpdateManager.downloadProgress.collectAsState()
     val downloadSize by com.alananasss.kittytune.data.UpdateManager.downloadSize.collectAsState()
     val releaseInfo = com.alananasss.kittytune.data.UpdateManager.releaseInfo
+
+    // The move to the native 2.x build has its own screen; it never opens the regular update dialog.
+    com.alananasss.kittytune.ui.migration.NativeMigrationHost()
 
     if (isDialogVisible) {
         UpdateDialog(
@@ -1621,6 +1803,13 @@ private fun isSameRoute(navController: androidx.navigation.NavController, target
             } ?: ""
             val targetTrackId = targetRoute.removePrefix("track_detail:").removePrefix("track_detail/").substringBefore("?")
             currentTrackId == targetTrackId
+        }
+        pattern == "together/{code}" -> {
+            val currentCode = currentEntry.arguments?.let { args ->
+                runCatching { args.read { getString("code") } }.getOrNull()
+            } ?: ""
+            val targetCode = targetRoute.removePrefix("together:").removePrefix("together/")
+            currentCode == targetCode
         }
         else -> pattern == targetRoute
     }

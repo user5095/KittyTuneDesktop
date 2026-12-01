@@ -33,14 +33,18 @@ import com.alananasss.kittytune.core.DesktopBackDispatcher
 import com.alananasss.kittytune.core.MAC_STATUS_MENU_ANCHOR
 import com.alananasss.kittytune.core.MacStatusMenu
 import com.alananasss.kittytune.core.MacStatusMenuItem
+import com.alananasss.kittytune.core.TogetherJoinNotification
 import com.alananasss.kittytune.core.str
 import com.alananasss.kittytune.data.TokenManager
+import com.alananasss.kittytune.data.together.Together
 import com.alananasss.kittytune.ui.ImageLoaderFactory
 import com.alananasss.kittytune.ui.main.MainScreen
 import com.alananasss.kittytune.ui.setup.SetupScreen
 import com.alananasss.kittytune.ui.theme.KittyTuneTheme
 import com.alananasss.kittytune.data.local.PlayerPreferences
 import com.alananasss.kittytune.core.AppInstance
+import com.alananasss.kittytune.core.BackgroundPlaybackShortcuts
+import com.alananasss.kittytune.core.PlaybackShortcut
 import com.alananasss.kittytune.ui.player.PlayerViewModel
 
 import androidx.compose.ui.input.key.isAltPressed
@@ -112,6 +116,9 @@ fun AppRouter(playerViewModel: PlayerViewModel? = null) {
         AppState.MAIN -> {
             com.alananasss.kittytune.utils.StartupTimeline.mark("router: composing main screen")
             if (playerViewModel != null) MainScreen(playerViewModel = playerViewModel) else MainScreen()
+            // One-time "what's new" carousel for people who updated (not fresh installs). It goes
+            // first: the pet announcement, when someone is due both, waits until it is closed.
+            com.alananasss.kittytune.ui.common.WhatsNewHost(setupCompletedAtLaunch = setupCompletedAtLaunch, playerViewModel = playerViewModel)
             // One-time "new: kitty pet" announcement for people who updated (not fresh installs).
             com.alananasss.kittytune.ui.pet.PetAnnouncementHost(setupCompletedAtLaunch = setupCompletedAtLaunch, playerViewModel = playerViewModel)
         }
@@ -129,6 +136,12 @@ fun main(args: Array<String>) {
     // Before anything heavy loads: a second launch only has to wake the first one up.
     // Arguments are files the OS asked us to open ("Open with", a double-click on an associated file).
     if (!com.alananasss.kittytune.core.SingleInstance.acquire(args.toList())) return
+    com.alananasss.kittytune.core.PerformanceSettings.applyAtStartup()
+    if (!trainStartupCache && System.getProperty("os.name").startsWith("Windows", ignoreCase = true)) {
+        com.alananasss.kittytune.core.ProtocolHandlerInstaller.registerAsync()
+        // Off the startup path: moves an install the MSI would delete, or redoes one an update deleted.
+        com.alananasss.kittytune.data.drm.NativeCdmSetup.repairIfLost()
+    }
     // Two costs that do not have to be on the path to the first frame, because neither is on the AWT
     // thread: Skiko's native library (13 MB to map and relocate, needed by the first window and by
     // nothing before it) and the Swing look and feel (Swing's own dialogs, which only exist once
@@ -169,9 +182,23 @@ fun main(args: Array<String>) {
 
     application {
         val playerViewModel = remember { PlayerViewModel(AppInstance.application) }
+        androidx.compose.runtime.DisposableEffect(playerViewModel) {
+            onDispose { playerViewModel.stopDiscordPresence() }
+        }
         com.alananasss.kittytune.utils.StartupTimeline.markOnce("PlayerViewModel created")
         val prefsForTray = remember { PlayerPreferences() }
         val stopOnTaskClear by prefsForTray.stopOnTaskClearFlow().collectAsState(initial = prefsForTray.getStopOnTaskClear())
+        LaunchedEffect(playerViewModel) {
+            if (!trainStartupCache) {
+                BackgroundPlaybackShortcuts.listen(prefsForTray.backgroundPlaybackShortcutsFlow()) { shortcut ->
+                    when (shortcut) {
+                        PlaybackShortcut.PLAY_PAUSE -> playerViewModel.togglePlayPause()
+                        PlaybackShortcut.PREVIOUS -> playerViewModel.smartPrevious()
+                        PlaybackShortcut.NEXT -> playerViewModel.playNext()
+                    }
+                }
+            }
+        }
 
         // Alternate icon switcher (issue #27): the selected variant drives both the
         // window/taskbar icon and the tray icon, live.
@@ -203,6 +230,12 @@ fun main(args: Array<String>) {
         val isLinux = remember { osName.contains("linux") || osName.contains("nix") }
         val isWindowsHost = remember { osName.contains("win") }
         val isMacHost = remember { osName.contains("mac") }
+
+        LaunchedEffect(Unit) {
+            Together.listenerJoined.collect { name ->
+                TogetherJoinNotification.show(osName, str("together_listener_joined", name))
+            }
+        }
 
         fun showMainWindow() {
             isWindowVisible = true
@@ -275,6 +308,7 @@ fun main(args: Array<String>) {
             if (iconIntegrationReady && !trainStartupCache) {
                 if (isMacHost) com.alananasss.kittytune.core.AppIconRuntime.applyMacDockIcon(appIconVariant)
                 runCatching { com.alananasss.kittytune.core.AppIconInstaller.apply(appIconVariant) }
+                if (!isWindowsHost) com.alananasss.kittytune.core.ProtocolHandlerInstaller.registerAsync()
             }
         }
 
@@ -571,6 +605,16 @@ fun main(args: Array<String>) {
                 icon = appIcon,
             state = windowState,
             onPreviewKeyEvent = { event ->
+                if (com.alananasss.kittytune.ui.game.GameKeys.active) {
+                    if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                        com.alananasss.kittytune.ui.game.GameKeys.escape()
+                        return@Window true
+                    }
+                    if (com.alananasss.kittytune.ui.game.GameKeys.handle(event)) {
+                        return@Window true
+                    }
+                    return@Window false
+                }
                 if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
                     DesktopBackDispatcher.onBack()
                     true
@@ -641,7 +685,9 @@ fun main(args: Array<String>) {
                 }
             },
             onKeyEvent = { event ->
-                if (!com.alananasss.kittytune.core.TextInputTracker.isFocused()) {
+                if (com.alananasss.kittytune.ui.game.GameKeys.active) {
+                    false
+                } else if (!com.alananasss.kittytune.core.TextInputTracker.isFocused()) {
                     com.alananasss.kittytune.core.GlobalShortcutDispatcher.dispatch(event)
                 } else false
             },
@@ -995,24 +1041,40 @@ private fun ThemedTitleBarEffect(window: java.awt.Window) {
     val captionText = scheme.onSurface
     val dark = caption.luminance() < 0.5f
 
-    androidx.compose.runtime.LaunchedEffect(enabled, caption, captionText, dark) {
-        // The window is realised by the time an effect runs, but a first launch can still race the
-        // native peer; one retry is enough and costs nothing when the first attempt worked.
+    // Retry once after window realization without cancelling/restarting a 400ms delay on every
+    // color frame while the dynamic theme cross-fades.
+    val latestCaption by androidx.compose.runtime.rememberUpdatedState(caption)
+    val latestCaptionText by androidx.compose.runtime.rememberUpdatedState(captionText)
+    val latestDark by androidx.compose.runtime.rememberUpdatedState(dark)
+
+    androidx.compose.runtime.LaunchedEffect(window, enabled) {
         com.alananasss.kittytune.core.MacWindowIntegration.themeTitleBar(window, enabled)
-        repeat(2) { attempt ->
-            if (attempt > 0) kotlinx.coroutines.delay(400)
-            if (enabled) {
-                com.alananasss.kittytune.data.theme.WindowsTitleBar.apply(window, caption, captionText, dark)
-            } else {
-                com.alananasss.kittytune.data.theme.WindowsTitleBar.reset(window)
-            }
+        kotlinx.coroutines.delay(400)
+        if (enabled) {
+            com.alananasss.kittytune.data.theme.WindowsTitleBar.apply(
+                window,
+                latestCaption,
+                latestCaptionText,
+                latestDark,
+            )
+        } else {
+            com.alananasss.kittytune.data.theme.WindowsTitleBar.reset(window)
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(enabled, caption, captionText, dark) {
+        if (enabled) {
+            com.alananasss.kittytune.data.theme.WindowsTitleBar.apply(window, caption, captionText, dark)
+        } else {
+            com.alananasss.kittytune.data.theme.WindowsTitleBar.reset(window)
         }
     }
 }
 
 /**
  * Sets the underlying AWT Window, root panes and child canvas components to match the dynamic theme palette.
- * Uses synchronous DisposableEffect with hierarchy and resize listeners to prevent light/gray flashes during resize.
+ * Registers hierarchy and resize listeners once per window and updates component backgrounds smoothly
+ * without tearing down listeners on every animation frame.
  */
 @Composable
 private fun ThemedWindowBackgroundEffect(window: java.awt.Window) {
@@ -1023,45 +1085,51 @@ private fun ThemedWindowBackgroundEffect(window: java.awt.Window) {
     val g = (background.green * 255f).toInt().coerceIn(0, 255)
     val b = (background.blue * 255f).toInt().coerceIn(0, 255)
     val awtBg = remember(r, g, b) { java.awt.Color(r, g, b) }
+    val latestBg = remember { androidx.compose.runtime.mutableStateOf(awtBg) }
+    latestBg.value = awtBg
 
-    androidx.compose.runtime.DisposableEffect(window, awtBg) {
-        fun applyBg(comp: java.awt.Component?) {
-            if (comp == null || !window.isDisplayable) return
-            runCatching {
-                comp.background = awtBg
-                if (comp is javax.swing.JComponent) {
-                    comp.isOpaque = true
-                }
-            }
-            if (comp is java.awt.Container) {
-                val children = runCatching { comp.components }.getOrNull() ?: return
-                for (child in children) {
-                    applyBg(child)
-                }
+    fun applyBg(comp: java.awt.Component?, color: java.awt.Color) {
+        if (comp == null || !window.isDisplayable) return
+        runCatching {
+            comp.background = color
+            if (comp is javax.swing.JComponent) {
+                comp.isOpaque = true
             }
         }
-
-        fun applyAll() {
-            if (!window.isDisplayable) return
-            runCatching {
-                window.background = awtBg
-                if (window is javax.swing.JFrame) {
-                    window.rootPane?.background = awtBg
-                    window.contentPane?.background = awtBg
-                    window.layeredPane?.background = awtBg
-                }
-                applyBg(window)
+        if (comp is java.awt.Container) {
+            val children = runCatching { comp.components }.getOrNull() ?: return
+            for (child in children) {
+                applyBg(child, color)
             }
         }
+    }
 
-        applyAll()
+    fun applyAll(color: java.awt.Color) {
+        if (!window.isDisplayable) return
+        runCatching {
+            window.background = color
+            if (window is javax.swing.JFrame) {
+                window.rootPane?.background = color
+                window.contentPane?.background = color
+                window.layeredPane?.background = color
+            }
+            applyBg(window, color)
+        }
+    }
+
+    androidx.compose.runtime.SideEffect {
+        applyAll(awtBg)
+    }
+
+    androidx.compose.runtime.DisposableEffect(window) {
+        applyAll(latestBg.value)
 
         val hierarchyListener = java.awt.event.HierarchyListener {
-            applyAll()
+            applyAll(latestBg.value)
         }
         val compListener = object : java.awt.event.ComponentAdapter() {
             override fun componentResized(e: java.awt.event.ComponentEvent?) {
-                applyAll()
+                applyAll(latestBg.value)
             }
         }
 

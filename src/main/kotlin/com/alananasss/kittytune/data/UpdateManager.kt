@@ -49,6 +49,27 @@ object UpdateManager {
     private val _downloadSize = MutableStateFlow(0L)
     val downloadSize = _downloadSize.asStateFlow()
 
+    /**
+     * True once the release found is a native 2.x one while this is the JVM build: the move is presented by
+     * its own screen (ui/migration) instead of the update dialog, and installed by [NativeMigration]'s rules.
+     */
+    private val _migrationAvailable = MutableStateFlow(false)
+    val migrationAvailable = _migrationAvailable.asStateFlow()
+
+    /** "Later" on the migration screen: hidden for this run, until the person checks for updates by hand. */
+    private val _migrationPostponed = MutableStateFlow(false)
+    val migrationPostponed = _migrationPostponed.asStateFlow()
+
+    fun postponeMigration() {
+        _migrationPostponed.value = true
+    }
+
+    /** Whether the release being installed is the move to the native build. */
+    val isMigrating: Boolean
+        get() = _migrationAvailable.value ||
+            (releaseInfo?.let { NativeMigration.isNativeVersion(it.versionName) } == true &&
+                NativeMigration.isRunningJvmBuild(AppUtils.getAppVersion()))
+
     var releaseInfo: GithubRelease? = null
     var downloadedInstallerFile: File? = null
     private var currentInstallProcess: Process? = null
@@ -56,6 +77,8 @@ object UpdateManager {
 
 
     private const val KEY_LAST_CHECK = "last_check_time"
+    /** Set while a native release is waiting, so every start-up asks again instead of waiting for the cooldown. */
+    private const val KEY_MIGRATION_PENDING = "native_migration_pending"
     private val prefs = NamedPrefs("update_cache")
 
     fun isAutoUpdateEnabled(): Boolean = com.alananasss.kittytune.data.local.PlayerPreferences().getAutoUpdateEnabled()
@@ -172,17 +195,20 @@ object UpdateManager {
     }
 
     suspend fun checkOnStartup() {
-        if (isAutoUpdateEnabled()) {
-            checkForUpdate(isManual = false)
-        }
+        // Tells the native build what to clean up, whichever way it ends up installed (see NativeMigration).
+        withContext(Dispatchers.IO) { NativeMigration.recordLeftoversForNativeBuild() }
+        // The move to the native build is asked about even with automatic updates off: it is a one-time
+        // prompt the person answers, never an install done behind their back.
+        checkForUpdate(isManual = false, migrationOnly = !isAutoUpdateEnabled())
     }
 
     private val client: OkHttpClient
         get() = com.alananasss.kittytune.data.network.ProxyManager.getOkHttpClient()
     private const val AUTO_CHECK_COOLDOWN_MS = 15 * 60 * 1000L
 
-    suspend fun checkForUpdate(isManual: Boolean = false) {
-        if (!isManual) {
+    suspend fun checkForUpdate(isManual: Boolean = false, migrationOnly: Boolean = false) {
+        val migrationPending = runCatching { prefs.getBoolean(KEY_MIGRATION_PENDING, false) }.getOrDefault(false)
+        if (!isManual && !migrationPending && testFeedUrl == null) {
             val lastCheck = prefs.getLong(KEY_LAST_CHECK, 0L)
             val now = System.currentTimeMillis()
             if (now - lastCheck < AUTO_CHECK_COOLDOWN_MS) {
@@ -194,12 +220,34 @@ object UpdateManager {
 
         try {
             val currentVersion = AppUtils.getAppVersion().replace("v", "")
-            val release = GithubClient.api.getLatestRelease()
+            // The highest stable release, not GitHub's "latest" flag: that flag stays on the 1.9 bridge while
+            // the native line ships, so that 1.8 and older (which only read /latest) never install 2.x directly.
+            val release = if (testFeedUrl != null) {
+                NativeMigration.pickNewestRelease(fetchTestFeed(testFeedUrl), currentVersion, ::isNewerVersion) ?: GithubRelease()
+            } else {
+                runCatching {
+                    NativeMigration.pickNewestRelease(GithubClient.api.getReleases(), currentVersion, ::isNewerVersion)
+                }.getOrNull() ?: GithubClient.api.getLatestRelease()
+            }
 
-            releaseInfo = release
             val remoteVersion = release.versionName.replace("v", "")
+            val newer = isNewerVersion(currentVersion, remoteVersion)
+            val migration = newer && NativeMigration.isNativeVersion(remoteVersion) &&
+                NativeMigration.isRunningJvmBuild(currentVersion)
+            runCatching { prefs.putBoolean(KEY_MIGRATION_PENDING, migration) }
 
-            if (isNewerVersion(currentVersion, remoteVersion)) {
+            if (migrationOnly && !migration) {
+                _status.value = UpdateStatus.IDLE
+            } else if (migration) {
+                releaseInfo = release
+                _status.value = UpdateStatus.AVAILABLE
+                _isDialogVisible.value = false
+                _migrationAvailable.value = true
+                // A check asked for by hand ("Check for updates") brings the screen back after "Later": it used
+                // to stay hidden, and since the move never opens the regular dialog, the check showed nothing.
+                if (isManual) _migrationPostponed.value = false
+            } else if (newer) {
+                releaseInfo = release
                 _status.value = UpdateStatus.AVAILABLE
                 _isDialogVisible.value = true
             } else {
@@ -244,29 +292,17 @@ object UpdateManager {
                     ?: dmgs.firstOrNull { !it.name.contains("-arm64", ignoreCase = true) && !it.name.contains("-x64", ignoreCase = true) }
             }
             osName.contains("nux") || osName.contains("nix") -> {
-                val archName = if (isArm) "aarch64" else "x86_64"
-                val debArch = if (isArm) "arm64" else "amd64"
-
-                val isArch = File("/etc/arch-release").exists() || File("/etc/pacman.conf").exists()
-                val isDebian = File("/etc/debian_version").exists()
-                val isRpm = File("/etc/redhat-release").exists() || File("/etc/fedora-release").exists()
-
-                if (isArch) {
-                    assets.find { it.name.endsWith(".pkg.tar.zst", ignoreCase = true) && (it.name.contains(archName, ignoreCase = true) || it.name.contains(osArch, ignoreCase = true)) }
-                        ?: assets.find { it.name.endsWith(".pkg.tar.zst", ignoreCase = true) }
-                } else if (isDebian) {
-                    assets.find { it.name.endsWith(".deb", ignoreCase = true) && (it.name.contains(debArch, ignoreCase = true) || it.name.contains(archName, ignoreCase = true)) }
-                        ?: assets.find { it.name.endsWith(".deb", ignoreCase = true) }
-                } else if (isRpm) {
-                    assets.find { it.name.endsWith(".rpm", ignoreCase = true) && (it.name.contains(archName, ignoreCase = true) || it.name.contains(osArch, ignoreCase = true)) }
-                        ?: assets.find { it.name.endsWith(".rpm", ignoreCase = true) }
-                } else {
-                    assets.find { it.name.endsWith(".AppImage", ignoreCase = true) }
-                        ?: assets.find { it.name.endsWith(".deb", ignoreCase = true) }
-                        ?: assets.find { it.name.endsWith(".rpm", ignoreCase = true) }
-                        ?: assets.find { it.name.endsWith(".pkg.tar.zst", ignoreCase = true) && it.name.contains(archName, ignoreCase = true) }
-                        ?: assets.firstOrNull()
-                }
+                val osRelease = runCatching {
+                    val releaseFile = File("/etc/os-release").takeIf { it.isFile } ?: File("/usr/lib/os-release")
+                    releaseFile.readText()
+                }.getOrDefault("")
+                val family = linuxPackageFamily(
+                    osRelease,
+                    File("/etc/arch-release").exists() || File("/etc/pacman.conf").exists(),
+                    File("/etc/debian_version").exists(),
+                    File("/etc/redhat-release").exists() || File("/etc/fedora-release").exists(),
+                )
+                selectLinuxUpdateAsset(assets, osArch, family)
             }
             else -> assets.firstOrNull()
         }
@@ -449,7 +485,17 @@ object UpdateManager {
                 osName.contains("nux") || osName.contains("nix") -> {
                     when {
                         file.name.endsWith(".pkg.tar.zst", ignoreCase = true) -> {
-                            arrayOf("pkexec", "pacman", "-U", "--noconfirm", file.absolutePath)
+                            // Up to 2.0 the Arch packages were archived by the CI user, so pacman installed
+                            // /opt/kitty-tune owned by uid 1001, and pacman never changes the owner of a directory
+                            // that already exists. Handing the folder back to root repairs those installations.
+                            arrayOf(
+                                "pkexec", "/bin/sh", "-c",
+                                "pacman -U --noconfirm \"$1\" && if [ -d /opt/kitty-tune ]; then chown -R root:root /opt/kitty-tune; fi",
+                                "kittytune-update", file.absolutePath,
+                            )
+                        }
+                        file.name.endsWith(".deb", ignoreCase = true) && isMigrating -> {
+                            arrayOf("pkexec", "/bin/sh", "-c", NativeMigration.DEB_MIGRATION_SCRIPT, "kittytune-migrate", file.absolutePath)
                         }
                         file.name.endsWith(".deb", ignoreCase = true) -> {
                             arrayOf("pkexec", "dpkg", "-i", file.absolutePath)
@@ -461,11 +507,22 @@ object UpdateManager {
                                 File("/usr/bin/yum").exists() -> "yum"
                                 else -> "dnf"
                             }
-                            arrayOf("pkexec", rpmManager, "install", "-y", file.absolutePath)
+                            if (isMigrating) {
+                                arrayOf("pkexec", "/bin/sh", "-c", NativeMigration.RPM_MIGRATION_SCRIPT, "kittytune-migrate", file.absolutePath, rpmManager)
+                            } else {
+                                arrayOf("pkexec", rpmManager, "install", "-y", file.absolutePath)
+                            }
                         }
                         file.name.endsWith(".AppImage", ignoreCase = true) -> {
                             file.setExecutable(true, false)
-                            ProcessBuilder(file.absolutePath).start()
+                            var launch = file
+                            if (isMigrating) {
+                                // The native AppImage takes the old one's place, so launchers and menu entries
+                                // pointing at it open 2.x from now on instead of the JVM build again.
+                                replaceRunningAppImage(file)?.let { launch = it }
+                                NativeMigration.removeNow()
+                            }
+                            ProcessBuilder(launch.absolutePath).start()
                             _status.value = UpdateStatus.READY_TO_INSTALL
                             kotlin.system.exitProcess(0)
                         }
@@ -506,13 +563,13 @@ object UpdateManager {
     }
 
     internal fun resolveKittyTuneExe(): File? {
-        val jpackagePath = System.getProperty("jpackage.app.path")
-        val possibleExePaths = mutableListOf<File>()
-        jpackagePath?.let { p ->
-            val f = File(p)
-            if (f.isFile) possibleExePaths.add(f)
-            else if (f.isDirectory) File(f, "KittyTune.exe").let { if (it.exists()) possibleExePaths.add(it) }
+        val jpackagePath = System.getProperty("jpackage.app-path") ?: System.getProperty("jpackage.app.path")
+        if (jpackagePath != null) {
+            val path = File(jpackagePath)
+            val launcher = if (path.isDirectory) File(path, "KittyTune.exe") else path
+            return launcher.takeIf { it.isAbsolute && it.isFile && it.name.equals("KittyTune.exe", ignoreCase = true) }
         }
+        val possibleExePaths = mutableListOf<File>()
         possibleExePaths.addAll(listOfNotNull(
             File(System.getenv("LOCALAPPDATA") ?: "", "KittyTune/KittyTune.exe"),
             File(System.getenv("LOCALAPPDATA") ?: "", "Programs/KittyTune/KittyTune.exe"),
@@ -534,36 +591,40 @@ object UpdateManager {
         val escapedLog = logFile.absolutePath.replace("'", "''")
         val escapedMsiLog = msiLogFile.absolutePath.replace("'", "''")
         val isMsi = installerFile.name.endsWith(".msi", ignoreCase = true)
+        val expectedVersion = releaseInfo?.versionName.orEmpty().replace("'", "''")
+        val support = requireNotNull(javaClass.getResourceAsStream("/updater/windows-install-support.ps1")).use {
+            it.bufferedReader(Charsets.UTF_8).readText()
+        }
 
         val installCmd = if (isMsi) {
             """
             Log "Executing msiexec..."
-            ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', '/qn', '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru -WindowStyle Hidden
+            ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', '/qn', 'REINSTALLMODE=amus', ('INSTALLDIR="{0}"' -f ${'$'}installDir), '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru -WindowStyle Hidden
             Log "msiexec silent install finished with exit code ${'$'}(${'$'}p.ExitCode)"
 
             # Fallback 1: If exit code 1638 (same version already installed), retry with REINSTALL=ALL
             if (${'$'}p.ExitCode -eq 1638) {
                 Log "Detected exit code 1638 (same version). Retrying silent reinstall..."
-                ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', 'REINSTALL=ALL', 'REINSTALLMODE=amus', '/qn', '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru -WindowStyle Hidden
+                ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', 'REINSTALL=ALL', '/qn', 'REINSTALLMODE=amus', ('INSTALLDIR="{0}"' -f ${'$'}installDir), '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru -WindowStyle Hidden
                 Log "msiexec silent reinstall finished with exit code ${'$'}(${'$'}p.ExitCode)"
             }
 
             # Fallback 2: If silent install failed (e.g. 1603 due to UAC elevation required), retry with basic UI (/qb)
-            if (${'$'}p.ExitCode -ne 0) {
+            if (${'$'}p.ExitCode -notin @(0, 3010, 1641)) {
                 Log "Silent install failed (${'$'}(${'$'}p.ExitCode)). Retrying with basic UI (/qb)..."
-                ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', '/qb', '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru
+                ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', '/qb', 'REINSTALLMODE=amus', ('INSTALLDIR="{0}"' -f ${'$'}installDir), '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru
                 Log "msiexec basic UI install finished with exit code ${'$'}(${'$'}p.ExitCode)"
                 if (${'$'}p.ExitCode -eq 1638) {
                     Log "Retrying basic UI install with REINSTALL=ALL..."
-                    ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', 'REINSTALL=ALL', 'REINSTALLMODE=amus', '/qb', '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru
+                    ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', 'REINSTALL=ALL', '/qb', 'REINSTALLMODE=amus', ('INSTALLDIR="{0}"' -f ${'$'}installDir), '/norestart', 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru
                     Log "msiexec basic UI reinstall finished with exit code ${'$'}(${'$'}p.ExitCode)"
                 }
             }
 
             # Fallback 3: Full interactive wizard if basic UI still failed
-            if (${'$'}p.ExitCode -ne 0) {
+            if (${'$'}p.ExitCode -notin @(0, 3010, 1641)) {
                 Log "Basic UI install failed (${'$'}(${'$'}p.ExitCode)). Retrying with interactive installer..."
-                ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', '/norestart', '/l*v', '"$escapedMsiLog"') -Wait -PassThru
+                ${'$'}p = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '"$escapedInstaller"', '/norestart', 'REINSTALLMODE=amus', ('INSTALLDIR="{0}"' -f ${'$'}installDir), 'MSIINSTALLPERUSER=1', 'ALLUSERS=2', 'REBOOT=ReallySuppress', '/l*v', '"$escapedMsiLog"') -Wait -PassThru
                 Log "msiexec interactive install finished with exit code ${'$'}(${'$'}p.ExitCode)"
             }
             """.trimIndent()
@@ -572,7 +633,7 @@ object UpdateManager {
             Log "Executing setup executable..."
             ${'$'}p = Start-Process -FilePath '$escapedInstaller' -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-') -Wait -PassThru -WindowStyle Hidden
             Log "Setup finished with exit code ${'$'}(${'$'}p.ExitCode)"
-            if (${'$'}p.ExitCode -ne 0) {
+            if (${'$'}p.ExitCode -notin @(0, 3010, 1641)) {
                 Log "Silent setup failed (${'$'}(${'$'}p.ExitCode)). Retrying with interactive installer..."
                 ${'$'}p = Start-Process -FilePath '$escapedInstaller' -Wait -PassThru
                 Log "Interactive setup finished with exit code ${'$'}(${'$'}p.ExitCode)"
@@ -582,13 +643,31 @@ object UpdateManager {
 
         return """
             # KittyTune Windows Auto-Updater Script
+            ${'$'}ErrorActionPreference = 'Stop'
+            $support
+            ${'$'}exePath = '$escapedTargetExe'
             ${'$'}logFile = '$escapedLog'
             function Log(${'$'}msg) {
                 ${'$'}ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
-                "[${'$'}ts] ${'$'}msg" | Out-File -FilePath ${'$'}logFile -Append -Encoding utf8
+                "[${'$'}ts] ${'$'}msg" | Out-File -LiteralPath ${'$'}logFile -Append -Encoding utf8
             }
 
             Log "Starting updater for PID $targetPid"
+            try {
+                if (![IO.File]::Exists(${'$'}exePath)) { throw 'Cannot determine the running KittyTune installation.' }
+                ${'$'}installDir = [IO.Path]::GetDirectoryName(${'$'}exePath)
+                ${'$'}expectedVersion = '$expectedVersion'
+                if (![string]::IsNullOrWhiteSpace(${'$'}expectedVersion)) {
+                    ${'$'}expectedKey = Get-KittyTuneVersionKey ${'$'}expectedVersion
+                } else {
+                    ${'$'}expectedVersion = Get-KittyTuneMsiVersion '$escapedInstaller'
+                    ${'$'}expectedKey = Get-KittyTuneVersionKey ${'$'}expectedVersion
+                }
+                ${if (isMsi) "Assert-KittyTuneMsiTarget '$escapedInstaller' ${'$'}installDir" else ""}
+            } catch {
+                Log "Cannot start update: ${'$'}(${'$'}_.Exception.Message)"
+                throw
+            }
             ${'$'}targetPid = $targetPid
             try {
                 ${'$'}proc = Get-Process -Id ${'$'}targetPid -ErrorAction Stop
@@ -598,8 +677,16 @@ object UpdateManager {
                 Log "Process ${'$'}targetPid is not running or already exited."
             }
 
-            Log "Ensuring all KittyTune processes are stopped..."
-            ${'$'}procs = Get-Process -Name "KittyTune", "kittytune", "WindowsSmtcBridge" -ErrorAction SilentlyContinue
+            Log "Stopping processes for ${'$'}exePath..."
+            ${'$'}bridgePath = [IO.Path]::GetFullPath((Join-Path ${'$'}installDir '${WindowsSmtcService.LEGACY_BRIDGE_PATH}'))
+            ${'$'}procs = Get-Process -Name "KittyTune", "WindowsSmtcBridge" -ErrorAction SilentlyContinue | Where-Object {
+                try {
+                    ${'$'}processPath = [IO.Path]::GetFullPath(${'$'}_.Path)
+                    ${'$'}processPath.Equals(${'$'}exePath,[StringComparison]::OrdinalIgnoreCase) -or
+                        ${'$'}processPath.Equals(${'$'}bridgePath,[StringComparison]::OrdinalIgnoreCase)
+                }
+                catch { ${'$'}false }
+            }
             if (${'$'}procs) {
                 ${'$'}procs | Stop-Process -Force -ErrorAction SilentlyContinue
                 ${'$'}procs | ForEach-Object {
@@ -608,29 +695,27 @@ object UpdateManager {
             }
             Start-Sleep -Seconds 2
 
-            $installCmd
-
-            ${'$'}exePath = '$escapedTargetExe'
-            if (-not (Test-Path -Path ${'$'}exePath)) {
-                ${'$'}candidates = @(
-                    "${'$'}env:LOCALAPPDATA\KittyTune\KittyTune.exe",
-                    "${'$'}env:LOCALAPPDATA\Programs\KittyTune\KittyTune.exe",
-                    "${'$'}env:ProgramFiles\KittyTune\KittyTune.exe",
-                    "${'$'}{env:ProgramFiles(x86)}\KittyTune\KittyTune.exe"
-                )
-                foreach (${'$'}c in ${'$'}candidates) {
-                    if (Test-Path -Path ${'$'}c) {
-                        ${'$'}exePath = ${'$'}c
-                        break
-                    }
+            ${'$'}shortcuts = @(Save-KittyTuneShortcuts -Executable ${'$'}exePath)
+            ${'$'}installed = ${'$'}false
+            try {
+                $installCmd
+                if (${'$'}p.ExitCode -notin @(0, 3010, 1641)) { throw "Installer failed with exit code ${'$'}(${'$'}p.ExitCode)." }
+                if (${'$'}p.ExitCode -in @(3010, 1641)) { Log 'Update installed; Windows restart is required before relaunch.'; return }
+                ${'$'}actualVersion = Get-KittyTuneVersion ${'$'}exePath
+                if ((Get-KittyTuneVersionKey ${'$'}actualVersion) -ne ${'$'}expectedKey) {
+                    throw "Expected version ${'$'}expectedVersion at ${'$'}exePath, found ${'$'}actualVersion."
                 }
-            }
-
-            if (Test-Path -Path ${'$'}exePath) {
-                Log "Relaunching KittyTune from ${'$'}exePath"
+                try {
+                    [IO.File]::WriteAllText((Join-Path ${'$'}installDir 'version.txt'), ${'$'}actualVersion + [Environment]::NewLine)
+                } catch { Log "Could not refresh version.txt: ${'$'}(${'$'}_.Exception.Message)" }
+                ${'$'}installed = ${'$'}true
+            } catch {
+                Log "Update failed: ${'$'}(${'$'}_.Exception.Message)"
+                throw
+            } finally { Restore-KittyTuneShortcuts -Snapshot ${'$'}shortcuts }
+            if (${'$'}installed) {
+                Log "Relaunching verified version ${'$'}actualVersion from ${'$'}exePath"
                 Start-Process -FilePath ${'$'}exePath
-            } else {
-                Log "Could not find KittyTune.exe to relaunch"
             }
             Log "Updater script finished."
         """.trimIndent()
@@ -642,11 +727,22 @@ object UpdateManager {
         try {
             val osName = System.getProperty("os.name", "").lowercase()
             when {
+                osName.contains("win") && isMigrating && downloadedInstallerFile?.exists() == true -> {
+                    if (!startWindowsMigration(requireNotNull(downloadedInstallerFile))) {
+                        _status.value = UpdateStatus.ERROR
+                        return
+                    }
+                    launched = true
+                }
                 osName.contains("win") -> {
                     val installer = downloadedInstallerFile
                     if (installer != null && installer.exists()) {
                         val currentPid = runCatching { ProcessHandle.current().pid() }.getOrDefault(0L)
                         val targetExe = resolveKittyTuneExe()
+                        if (targetExe == null) {
+                            _status.value = UpdateStatus.ERROR
+                            return
+                        }
                         val tmpDir = File(System.getProperty("java.io.tmpdir"), "KittyTuneUpdates")
                         tmpDir.mkdirs()
                         val scriptFile = File(tmpDir, "update_install_${System.currentTimeMillis()}.ps1")
@@ -659,7 +755,7 @@ object UpdateManager {
                             logFile = logFile,
                             msiLogFile = msiLogFile
                         )
-                        scriptFile.writeText(scriptContent, Charsets.UTF_8)
+                        scriptFile.writeBytes(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + scriptContent.toByteArray(Charsets.UTF_8))
 
                         ProcessBuilder(
                             "powershell.exe",
@@ -686,6 +782,15 @@ object UpdateManager {
                 osName.contains("nux") || osName.contains("nix") -> {
                     val jpackagePath = System.getProperty("jpackage.app.path")
                     val possibleBinPaths = mutableListOf<File>()
+                    if (isMigrating) {
+                        // The native Arch package puts the executable at the root of /opt/kitty-tune, the native
+                        // .deb and .rpm (built by electron-builder) under /opt/KittyTune.
+                        possibleBinPaths.add(File("/opt/kitty-tune/KittyTune"))
+                        possibleBinPaths.add(File("/opt/KittyTune/KittyTune"))
+                        NativeMigration.removeNow()
+                        // Installed by now: the package would otherwise sit in the temporary folder until a reboot.
+                        downloadedInstallerFile?.takeIf { !it.name.endsWith(".AppImage", ignoreCase = true) }?.delete()
+                    }
                     jpackagePath?.let { p ->
                         val f = File(p)
                         if (f.isFile) possibleBinPaths.add(f)
@@ -808,11 +913,64 @@ object UpdateManager {
             script.outputStream().use { input.copyTo(it) }
         }
         val log = File(work, "update.log")
+        val leftovers = if (isMigrating) NativeMigration.writeLeftoverList(File(work, "leftovers.txt")).path else ""
         ProcessBuilder(
             "/bin/bash", script.path, ProcessHandle.current().pid().toString(),
             dmg.path, bundle.path, arch, work.path,
-            com.alananasss.kittytune.core.str("update_mac_failed") + "\n" + log.path
+            com.alananasss.kittytune.core.str("update_mac_failed") + "\n" + log.path,
+            leftovers,
         ).redirectErrorStream(true).redirectOutput(log).start()
+        return true
+    }
+
+    /**
+     * Replaces the AppImage this process was started from (`$APPIMAGE`) with [downloaded], in place. Renaming
+     * over a running AppImage is safe: the running one keeps its mounted image until it exits.
+     */
+    private fun replaceRunningAppImage(downloaded: File): File? = runCatching {
+        val current = System.getenv("APPIMAGE")?.let(::File)?.takeIf { it.isFile && it.parentFile?.canWrite() == true }
+            ?: return null
+        val staged = File(current.parentFile, ".${current.name}.native")
+        downloaded.copyTo(staged, overwrite = true)
+        staged.setExecutable(true, false)
+        java.nio.file.Files.move(
+            staged.toPath(), current.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+        runCatching { downloaded.delete() }
+        current
+    }.onFailure { com.alananasss.kittytune.utils.Logger.w("UpdateManager", "Could not replace the AppImage: ${it.message}") }
+        .getOrNull()
+
+    /**
+     * Hands the move to the native build over to `updater/windows-migrate-native.ps1`, which runs once this
+     * process has exited: it installs the 2.x MSI where that package installs itself, checks the new
+     * executable, points the existing shortcuts at it, removes the old installation folder and the JVM
+     * build's leftovers, and starts KittyTune 2.x.
+     */
+    private fun startWindowsMigration(installer: File): Boolean {
+        val oldExe = resolveKittyTuneExe() ?: return false
+        val expected = releaseInfo?.versionName?.removePrefix("v").orEmpty()
+        if (expected.isBlank()) return false
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "KittyTuneUpdates").apply { mkdirs() }
+        val stamp = System.currentTimeMillis()
+        val script = File(tmpDir, "migrate_native_$stamp.ps1")
+        val body = requireNotNull(javaClass.getResourceAsStream("/updater/windows-migrate-native.ps1")).use { it.readBytes() }
+        // With a BOM, Windows PowerShell 5.1 reads the script as UTF-8 rather than the ANSI code page.
+        script.writeBytes(byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + body)
+        val leftovers = NativeMigration.writeLeftoverList(File(tmpDir, "migrate_leftovers_$stamp.txt"))
+        ProcessBuilder(
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+            "-File", script.absolutePath,
+            "-TargetPid", ProcessHandle.current().pid().toString(),
+            "-Installer", installer.absolutePath,
+            "-OldExe", oldExe.absolutePath,
+            "-ExpectedVersion", expected,
+            "-LogFile", File(tmpDir, "kittytune_migration.log").absolutePath,
+            "-MsiLog", File(tmpDir, "kittytune_migration_msi.log").absolutePath,
+            "-CleanupList", leftovers.absolutePath,
+            "-FailureMessage", com.alananasss.kittytune.core.str("native_migration_failed_dialog"),
+        ).start()
         return true
     }
 
@@ -874,6 +1032,21 @@ object UpdateManager {
             cancelDownload()
         } else {
             _isDialogVisible.value = false
+        }
+    }
+
+    /**
+     * For testing updates before they are published: `KITTYTUNE_UPDATE_FEED` names a JSON file in the format of
+     * GitHub's release list (served over http, e.g. `python3 -m http.server`), read instead of GitHub. It also
+     * skips the check cooldown. See docs/update-path-validation.md.
+     */
+    private val testFeedUrl: String? = System.getenv("KITTYTUNE_UPDATE_FEED")?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun fetchTestFeed(url: String): List<GithubRelease> {
+        val request = Request.Builder().url(url).header("User-Agent", "KittyTuneDesktop").build()
+        client.newCall(request).execute().use { response ->
+            check(response.isSuccessful) { "Update feed answered HTTP ${response.code}" }
+            return com.google.gson.Gson().fromJson(response.body.string(), Array<GithubRelease>::class.java).toList()
         }
     }
 
