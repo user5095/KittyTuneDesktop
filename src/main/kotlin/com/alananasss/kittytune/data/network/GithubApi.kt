@@ -45,7 +45,7 @@ interface GithubApiService {
      * trusting GitHub's "latest" flag: during the move to the native 2.x line, the JVM bridge (1.9.x) keeps that
      * flag so older versions, which only read /latest, always go through the bridge first.
      */
-    @GET("repos/alan7383/KittyTuneDesktop/releases?per_page=30")
+    @GET("repos/user5095/KittyTuneDesktop/releases?per_page=30")
     suspend fun getReleases(): List<GithubRelease>
 }
 

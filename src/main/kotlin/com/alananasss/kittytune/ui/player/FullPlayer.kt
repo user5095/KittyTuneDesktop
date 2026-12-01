@@ -54,6 +54,8 @@ import androidx.compose.material.icons.rounded.CloseFullscreen
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.ThumbDown
@@ -1285,6 +1287,19 @@ private fun TrackCredit(viewModel: PlayerViewModel, palette: FullPlayerPalette) 
                 size = 22.dp,
                 onClick = { viewModel.toggleLike() },
             )
+            val isLocalFile = track.source == "local" || (track.id < 0 && track.source != "youtube")
+            if (!isLocalFile) {
+                val downloaded by com.alananasss.kittytune.data.DownloadManager.downloadedIds.collectAsState()
+                val inProgress by com.alananasss.kittytune.data.DownloadManager.downloadProgress.collectAsState()
+                val isDownloadActive = track.id in downloaded || track.id in inProgress
+                QuietButton(
+                    icon = if (isDownloadActive) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                    label = str("btn_download"),
+                    tint = if (isDownloadActive) MaterialTheme.colorScheme.primary else palette.dim,
+                    size = 22.dp,
+                    onClick = { viewModel.toggleDownload(track) },
+                )
+            }
             if (viewModel.uiIsYourMixActive) {
                 QuietButton(
                     icon = Icons.Rounded.ThumbDown,

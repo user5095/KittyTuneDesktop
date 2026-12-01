@@ -6945,6 +6945,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application),
         if (DownloadManager.isTrackDownloading(track.id)) return; DownloadManager.downloadTrack(track)
     }
 
+    /** Full player "Download" button: starts the download, or cancels it while it is still running. */
+    fun toggleDownload(track: Track) {
+        if (track.source == "local" || (track.id < 0 && track.source != "youtube")) return // already on disk
+        if (DownloadManager.isTrackDownloading(track.id)) DownloadManager.cancelDownload(track.id) else downloadTrack(track)
+    }
+
     /**
      * Says something to the user, through the same channel the sleep timer uses.
      *
